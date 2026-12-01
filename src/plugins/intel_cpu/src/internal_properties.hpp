@@ -87,4 +87,55 @@ static constexpr Property<bool, PropertyMutability::RW> enable_sage_attn{"ENABLE
  */
 static constexpr Property<bool, PropertyMutability::RW> export_hsm_format{"CPU_EXPORT_HSM_FORMAT"};
 
+/**
+ * @brief AI kernel generator (aikernelgen) integration mode: OFF (default) | TEMPLATE | ASYNC | AGENT.
+ * TEMPLATE - use the cached kernel or build the deterministic template kernel synchronously
+ * ASYNC - as TEMPLATE, and additionally launch a detached agent build that a later compile_model picks up
+ * AGENT - run the agent build synchronously during compile_model
+ */
+static constexpr Property<std::string, PropertyMutability::RW> aikernelgen_mode{"AIKERNELGEN_MODE"};
+
+/**
+ * @brief aikernelgen kernel cache directory (default: env OVAIKG_CACHE_DIR or $HOME/.cache/ov_aikernelgen)
+ */
+static constexpr Property<std::string, PropertyMutability::RW> aikernelgen_cache_dir{"AIKERNELGEN_CACHE_DIR"};
+
+/**
+ * @brief Root of the ovaikg bridge package, prepended to PYTHONPATH (default: env OVAIKG_HOME)
+ */
+static constexpr Property<std::string, PropertyMutability::RW> aikernelgen_home{"AIKERNELGEN_HOME"};
+
+/**
+ * @brief Python executable used to run the bridge (default: env OVAIKG_PYTHON, <home>/.venv/bin/python, python3)
+ */
+static constexpr Property<std::string, PropertyMutability::RW> aikernelgen_python{"AIKERNELGEN_PYTHON"};
+
+/**
+ * @brief LLM model name passed to the bridge agent mode (default: claude-sonnet-5.5)
+ */
+static constexpr Property<std::string, PropertyMutability::RW> aikernelgen_agent_model{"AIKERNELGEN_AGENT_MODEL"};
+
+/**
+ * @brief Max attempts of the bridge agent mode (0 = bridge default)
+ */
+static constexpr Property<int32_t, PropertyMutability::RW> aikernelgen_agent_max_attempts{
+    "AIKERNELGEN_AGENT_MAX_ATTEMPTS"};
+
+/**
+ * @brief Time budget in seconds of the bridge agent mode (0 = bridge default)
+ */
+static constexpr Property<int32_t, PropertyMutability::RW> aikernelgen_agent_time_budget_s{
+    "AIKERNELGEN_AGENT_TIME_BUDGET_S"};
+
+/**
+ * @brief aikernelgen granularity: "STITCHED" (default, one kernel for the whole chain) or "PER_KERNEL" (one kernel per
+ * FC layer plus one for Softmax, executed node by node by the CPU graph)
+ */
+static constexpr Property<std::string, PropertyMutability::RW> aikernelgen_granularity{"AIKERNELGEN_GRANULARITY"};
+
+/**
+ * @brief Requantisation mode forwarded to the bridge as --requant: "tflite" | "float" | "" (bridge default)
+ */
+static constexpr Property<std::string, PropertyMutability::RW> aikernelgen_requant{"AIKERNELGEN_REQUANT"};
+
 }  // namespace ov::intel_cpu

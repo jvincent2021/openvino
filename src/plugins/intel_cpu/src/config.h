@@ -95,6 +95,20 @@ struct Config {
     ov::internal::CacheQuantAlgorithm keyCacheQuantAlg = ov::internal::CacheQuantAlgorithm::SCALAR;
     ov::internal::CacheQuantAlgorithm valueCacheQuantAlg = ov::internal::CacheQuantAlgorithm::SCALAR;
     bool enableSageAttn = false;
+
+    enum class AiKernelGenMode : uint8_t { Off, Template, Async, Agent };
+    enum class AiKernelGenGranularity : uint8_t { Stitched, PerKernel };
+    struct AiKernelGenConfig {
+        AiKernelGenMode mode = AiKernelGenMode::Off;
+        AiKernelGenGranularity granularity = AiKernelGenGranularity::Stitched;
+        std::string cacheDir;  // empty -> resolved from env / $HOME at use time
+        std::string home;
+        std::string python;
+        std::string agentModel = "claude-sonnet-5.5";
+        int32_t agentMaxAttempts = 0;
+        int32_t agentTimeBudgetS = 0;
+        std::string requant;  // tflite|float, empty -> bridge default
+    } aikg;
     ov::threading::IStreamsExecutor::Config streamExecutorConfig;
     int streams = 1;
     bool streamsChanged = false;

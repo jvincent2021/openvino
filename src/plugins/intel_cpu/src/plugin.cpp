@@ -738,6 +738,8 @@ ov::SupportedOpsMap Plugin::query_model(const std::shared_ptr<const ov::Model>& 
     Config::ModelType modelType = getModelType(model);
     conf.applyRtInfo(model);
     conf.readProperties(config, modelType);
+    // query_model must not build/launch external kernels
+    conf.aikg.mode = Config::AiKernelGenMode::Off;
 
     auto context = std::make_shared<GraphContext>(conf, fake_w_cache, false);
 

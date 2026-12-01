@@ -18,6 +18,7 @@
 #include "cpu_types.h"
 #include "graph.h"
 #include "node.h"
+#include "nodes/aikernelgen.h"
 #include "nodes/paged_attn.h"
 #include "nodes/scaled_attn.h"
 #include "onednn/dnnl.h"
@@ -136,6 +137,11 @@ std::map<std::string, std::string> extract_node_metadata(const NodePtr& node) {
         auto* pa_node = dynamic_cast<node::PagedAttention*>(node.get());
         OPENVINO_ASSERT(pa_node != nullptr, "[CPU] Unexpected: PagedAttention node cast failed");
         serialization_info["block_size"] = std::to_string(pa_node->getBlockSize());
+    }
+    if (node->getType() == Type::AiKernelGen) {
+        auto* aikg_node = dynamic_cast<node::AiKernelGen*>(node.get());
+        OPENVINO_ASSERT(aikg_node != nullptr, "[CPU] Unexpected: AiKernelGen node cast failed");
+        serialization_info["aikernelgen_dir"] = aikg_node->getKernelDir();
     }
 
     return serialization_info;

@@ -232,6 +232,24 @@ static const char exec_graph_path_message[] =
 static const char dump_config_message[] =
     "Optional. Path to JSON file to dump OV parameters, which were set by application.";
 
+// @brief messages for aikernelgen options (CPU plugin)
+static const char aikernelgen_message[] =
+    "Optional. CPU only. AI-generated kernel mode for int8 MLP chains: OFF (default), TEMPLATE, ASYNC or AGENT. "
+    "When not OFF, the model is also compiled with AIKERNELGEN_MODE=OFF after the measurement and a stock vs "
+    "aikernelgen latency/accuracy comparison is printed.";
+static const char aikernelgen_cache_message[] = "Optional. CPU only. aikernelgen kernel cache directory.";
+static const char aikernelgen_home_message[] =
+    "Optional. CPU only. Root of the ovaikg bridge package (added to PYTHONPATH of the bridge process).";
+static const char aikernelgen_python_message[] = "Optional. CPU only. Python executable used to run the ovaikg bridge.";
+static const char aikernelgen_granularity_message[] =
+    "Optional. CPU only. STITCHED (default): one generated kernel for the whole int8 MLP chain; PER_KERNEL: one kernel "
+    "per FC layer plus one for Softmax, executed node by node.";
+static const char aikernelgen_requant_message[] =
+    "Optional. CPU only. Requantization of the generated kernels: tflite or float (default: bridge default).";
+static const char aikernelgen_compare_all_message[] =
+    "Optional. CPU only. With -aikernelgen, compare stock, STITCHED and PER_KERNEL (same mode/requant/cache) in one "
+    "table instead of stock vs the selected granularity only.";
+
 // @brief message for load config option
 static const char load_config_message[] =
     "Optional. Path to JSON file to load custom OV parameters."
@@ -380,6 +398,15 @@ DEFINE_bool(pcseq, false, pcseq_message);
 /// @brief Path to a file where to store executable graph information serialized
 DEFINE_string(exec_graph_path, "", exec_graph_path_message);
 
+/// @brief Define flags for the CPU plugin aikernelgen kernels
+DEFINE_string(aikernelgen, "", aikernelgen_message);
+DEFINE_string(aikernelgen_cache, "", aikernelgen_cache_message);
+DEFINE_string(aikernelgen_home, "", aikernelgen_home_message);
+DEFINE_string(aikernelgen_python, "", aikernelgen_python_message);
+DEFINE_string(aikernelgen_granularity, "", aikernelgen_granularity_message);
+DEFINE_string(aikernelgen_requant, "", aikernelgen_requant_message);
+DEFINE_bool(aikernelgen_compare_all, false, aikernelgen_compare_all_message);
+
 /// @brief Define flag for loading configuration file <br>
 DEFINE_string(load_config, "", load_config_message);
 
@@ -447,4 +474,13 @@ static void show_usage() {
     std::cout << "    -exec_graph_path        " << exec_graph_path_message << std::endl;
     std::cout << "    -dump_config            " << dump_config_message << std::endl;
     std::cout << "    -load_config            " << load_config_message << std::endl;
+    std::cout << std::endl;
+    std::cout << "AI kernel generation (CPU):" << std::endl;
+    std::cout << "    -aikernelgen <OFF|TEMPLATE|ASYNC|AGENT> " << aikernelgen_message << std::endl;
+    std::cout << "    -aikernelgen_cache <dir>  " << aikernelgen_cache_message << std::endl;
+    std::cout << "    -aikernelgen_home <dir>   " << aikernelgen_home_message << std::endl;
+    std::cout << "    -aikernelgen_python <exe> " << aikernelgen_python_message << std::endl;
+    std::cout << "    -aikernelgen_granularity <STITCHED|PER_KERNEL> " << aikernelgen_granularity_message << std::endl;
+    std::cout << "    -aikernelgen_requant <tflite|float> " << aikernelgen_requant_message << std::endl;
+    std::cout << "    -aikernelgen_compare_all  " << aikernelgen_compare_all_message << std::endl;
 }

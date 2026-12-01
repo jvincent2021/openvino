@@ -61,6 +61,7 @@ impl_desc_type parse_impl_name(std::string impl_desc_name) {
     SEARCH_WORD(kleidiai);
     SEARCH_WORD(asimd);
     SEARCH_WORD(gv);
+    SEARCH_WORD(aikernelgen);
     if ((res & impl_desc_type::avx2) != impl_desc_type::avx2 &&
         (res & impl_desc_type::avx512) != impl_desc_type::avx512) {
         SEARCH_WORD(avx);
@@ -163,6 +164,7 @@ const char* impl_type_to_string(impl_desc_type type) {
     CASE(jit_gv);
     CASE(kleidiai);
     CASE(gemm_kleidiai);
+    CASE(aikernelgen);
 
 #undef CASE
     return "unknown";

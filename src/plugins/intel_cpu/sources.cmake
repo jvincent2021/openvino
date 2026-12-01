@@ -96,6 +96,8 @@ set(CPU_PLUGIN_SRCS
     ${CPU_SRC_DIR}/memory_state.h
     ${CPU_SRC_DIR}/node.cpp
     ${CPU_SRC_DIR}/node.h
+    ${CPU_SRC_DIR}/nodes/aikernelgen.cpp
+    ${CPU_SRC_DIR}/nodes/aikernelgen.h
     ${CPU_SRC_DIR}/nodes/adaptive_pooling.cpp
     ${CPU_SRC_DIR}/nodes/adaptive_pooling.h
     ${CPU_SRC_DIR}/nodes/batch_to_space.cpp
@@ -583,6 +585,8 @@ set(CPU_PLUGIN_SRCS
     ${CPU_SRC_DIR}/sub_memory_manager.hpp
     ${CPU_SRC_DIR}/thread_pool_imp.cpp
     ${CPU_SRC_DIR}/thread_pool_imp.hpp
+    ${CPU_SRC_DIR}/transformations/cpu_opset/common/op/aikernelgen_subgraph.cpp
+    ${CPU_SRC_DIR}/transformations/cpu_opset/common/op/aikernelgen_subgraph.hpp
     ${CPU_SRC_DIR}/transformations/cpu_opset/common/op/causal_mask_preprocess.cpp
     ${CPU_SRC_DIR}/transformations/cpu_opset/common/op/causal_mask_preprocess.hpp
     ${CPU_SRC_DIR}/transformations/cpu_opset/common/op/leaky_relu.cpp
@@ -599,6 +603,8 @@ set(CPU_PLUGIN_SRCS
     ${CPU_SRC_DIR}/transformations/cpu_opset/common/op/submodel.hpp
     ${CPU_SRC_DIR}/transformations/cpu_opset/common/op/swish_cpu.cpp
     ${CPU_SRC_DIR}/transformations/cpu_opset/common/op/swish_cpu.hpp
+    ${CPU_SRC_DIR}/transformations/cpu_opset/common/pass/aikernelgen_tokenization.cpp
+    ${CPU_SRC_DIR}/transformations/cpu_opset/common/pass/aikernelgen_tokenization.hpp
     ${CPU_SRC_DIR}/transformations/cpu_opset/common/pass/align_matmul_input_ranks.cpp
     ${CPU_SRC_DIR}/transformations/cpu_opset/common/pass/align_matmul_input_ranks.hpp
     ${CPU_SRC_DIR}/transformations/cpu_opset/common/pass/causal_mask_preprocess_fusion.cpp
@@ -670,6 +676,8 @@ set(CPU_PLUGIN_SRCS
     ${CPU_SRC_DIR}/transformations/transformation_pipeline.h
     ${CPU_SRC_DIR}/transformations/utils.cpp
     ${CPU_SRC_DIR}/transformations/utils.hpp
+    ${CPU_SRC_DIR}/utils/aikernelgen_kernel.cpp
+    ${CPU_SRC_DIR}/utils/aikernelgen_kernel.hpp
     ${CPU_SRC_DIR}/utils/arch_macros.h
     ${CPU_SRC_DIR}/utils/arm_isa_support.cpp
     ${CPU_SRC_DIR}/utils/arm_isa_support.h

@@ -5,6 +5,7 @@
 #include "cpu_types.h"
 #include "node.h"
 #include "nodes/adaptive_pooling.h"
+#include "nodes/aikernelgen.h"
 #include "nodes/batch_to_space.h"
 #include "nodes/bin_conv.h"
 #include "nodes/broadcast.h"
@@ -231,6 +232,7 @@ Node::NodesFactory::NodesFactory() : Factory("NodesFactory") {
     INTEL_CPU_NODE(Eye, Type::Eye);
     INTEL_CPU_NODE(Unique, Type::Unique);
     INTEL_CPU_NODE(Ngram, Type::Ngram);
+    INTEL_CPU_NODE(AiKernelGen, Type::AiKernelGen);
     INTEL_CPU_NODE(NgramHash, Type::NgramHash);
     INTEL_CPU_NODE(RoPE, Type::RoPE);
     INTEL_CPU_NODE(CausalMaskPreprocess, Type::CausalMaskPreprocess);

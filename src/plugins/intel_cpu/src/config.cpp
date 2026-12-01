@@ -5,6 +5,7 @@
 #include "config.h"
 
 #include <algorithm>
+#include <cctype>
 #include <cstdint>
 #include <map>
 #include <memory>
@@ -513,6 +514,75 @@ void Config::readProperties(const ov::AnyMap& prop, const ModelType modelType) {
                                " for property key ",
                                ov::intel_cpu::export_hsm_format.name(),
                                ". Expected only true/false.");
+            }
+        } else if (key == ov::intel_cpu::aikernelgen_mode.name()) {
+            auto mode = val.as<std::string>();
+            std::transform(mode.begin(), mode.end(), mode.begin(), [](unsigned char c) {
+                return static_cast<char>(std::toupper(c));
+            });
+            if (mode == "OFF") {
+                aikg.mode = AiKernelGenMode::Off;
+            } else if (mode == "TEMPLATE") {
+                aikg.mode = AiKernelGenMode::Template;
+            } else if (mode == "ASYNC") {
+                aikg.mode = AiKernelGenMode::Async;
+            } else if (mode == "AGENT") {
+                aikg.mode = AiKernelGenMode::Agent;
+            } else {
+                OPENVINO_THROW("Wrong value ",
+                               val.as<std::string>(),
+                               " for property key ",
+                               ov::intel_cpu::aikernelgen_mode.name(),
+                               ". Expected only OFF/TEMPLATE/ASYNC/AGENT.");
+            }
+        } else if (key == ov::intel_cpu::aikernelgen_cache_dir.name()) {
+            aikg.cacheDir = val.as<std::string>();
+        } else if (key == ov::intel_cpu::aikernelgen_home.name()) {
+            aikg.home = val.as<std::string>();
+        } else if (key == ov::intel_cpu::aikernelgen_python.name()) {
+            aikg.python = val.as<std::string>();
+        } else if (key == ov::intel_cpu::aikernelgen_granularity.name()) {
+            auto granularity = val.as<std::string>();
+            std::transform(granularity.begin(), granularity.end(), granularity.begin(), [](unsigned char c) {
+                return static_cast<char>(std::toupper(c));
+            });
+            if (granularity == "STITCHED") {
+                aikg.granularity = AiKernelGenGranularity::Stitched;
+            } else if (granularity == "PER_KERNEL") {
+                aikg.granularity = AiKernelGenGranularity::PerKernel;
+            } else {
+                OPENVINO_THROW("Wrong value ",
+                               granularity,
+                               " for property key ",
+                               ov::intel_cpu::aikernelgen_granularity.name(),
+                               ". Expected only STITCHED/PER_KERNEL.");
+            }
+        } else if (key == ov::intel_cpu::aikernelgen_requant.name()) {
+            auto requant = val.as<std::string>();
+            std::transform(requant.begin(), requant.end(), requant.begin(), [](unsigned char c) {
+                return static_cast<char>(std::tolower(c));
+            });
+            if (!requant.empty() && requant != "tflite" && requant != "float") {
+                OPENVINO_THROW("Wrong value ",
+                               requant,
+                               " for property key ",
+                               ov::intel_cpu::aikernelgen_requant.name(),
+                               ". Expected tflite, float or empty.");
+            }
+            aikg.requant = requant;
+        } else if (key == ov::intel_cpu::aikernelgen_agent_model.name()) {
+            aikg.agentModel = val.as<std::string>();
+        } else if (key == ov::intel_cpu::aikernelgen_agent_max_attempts.name()) {
+            try {
+                aikg.agentMaxAttempts = val.as<int32_t>();
+            } catch (ov::Exception&) {
+                OPENVINO_THROW("Wrong value for property key ", ov::intel_cpu::aikernelgen_agent_max_attempts.name());
+            }
+        } else if (key == ov::intel_cpu::aikernelgen_agent_time_budget_s.name()) {
+            try {
+                aikg.agentTimeBudgetS = val.as<int32_t>();
+            } catch (ov::Exception&) {
+                OPENVINO_THROW("Wrong value for property key ", ov::intel_cpu::aikernelgen_agent_time_budget_s.name());
             }
         } else if (key == ov::enable_weightless.name()) {
             try {

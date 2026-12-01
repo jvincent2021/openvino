@@ -52,6 +52,9 @@ enum impl_desc_type : int64_t {
 
     kleidiai = 1LL << 33,
 
+    // externally generated kernels (aikernelgen)
+    aikernelgen = 1LL << 34,
+
     // real types
     ref_any = ref | any,
 

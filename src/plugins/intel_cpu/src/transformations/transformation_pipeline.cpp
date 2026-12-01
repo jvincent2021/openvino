@@ -158,6 +158,7 @@
 #include "transformations/low_precision/mark_dequantization_subgraph.hpp"
 
 // CPU specific transformations
+#include "transformations/cpu_opset/common/pass/aikernelgen_tokenization.hpp"
 #include "transformations/cpu_opset/common/pass/clamp_bf16_scalar_constants.hpp"
 #include "transformations/cpu_opset/common/pass/disable_bf16_comp_cumsum_sin_gen.hpp"
 #include "transformations/cpu_opset/common/pass/insert_convert_after_extension.hpp"
@@ -448,6 +449,12 @@ bool Transformations::fuse_type_to_convert(const std::shared_ptr<ov::Node>& node
 
 void Transformations::UpToLpt() {
     using namespace ov::pass::low_precision;
+    if (config.aikg.mode != Config::AiKernelGenMode::Off) {
+        // must see the original quantized pattern, before PreLpt/LPT/Snippets rewrite it
+        ov::pass::Manager aikgManager("CPU:AiKernelGen");
+        aikgManager.register_pass<AiKernelGenTokenization>(config.aikg);
+        aikgManager.run_passes(model);
+    }
     static const std::set<levels>& supported_fq_levels = {levels::int4,
                                                           levels::int4_narrow_range,
                                                           levels::int8,

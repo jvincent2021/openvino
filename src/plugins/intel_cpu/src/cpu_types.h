@@ -128,6 +128,7 @@ enum class Type : uint8_t {
     RandomUniform,
     Unique,
     Ngram,
+    AiKernelGen,
     NgramHash,
     ScaledDotProductAttention,
     PagedAttention,

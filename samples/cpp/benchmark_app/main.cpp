@@ -3,15 +3,23 @@
 //
 
 #include <algorithm>
+#include <cctype>
 #include <chrono>
+#include <cmath>
+#include <fstream>
+#include <iomanip>
 #include <map>
 #include <memory>
+#include <random>
+#include <sstream>
 #include <string>
 #include <thread>
 #include <utility>
 #include <vector>
 
 // clang-format off
+#include <nlohmann/json.hpp>
+
 #include "openvino/openvino.hpp"
 #include "openvino/pass/serialize.hpp"
 
@@ -43,6 +51,7 @@
 #include <sys/resource.h>
 #elif defined(__linux__)
 #include <fstream>
+#include <iomanip>
 #include <regex>
 #include <sstream>
 #else
@@ -326,6 +335,284 @@ void fuse_mean_scale(ov::preprocess::PrePostProcessor& preproc, const benchmark_
                 .scale(input_info.second.scale);
         }
     }
+}
+
+std::string to_upper(std::string s) {
+    std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) {
+        return static_cast<char>(std::toupper(c));
+    });
+    return s;
+}
+
+bool aikernelgen_enabled() {
+    return !FLAGS_aikernelgen.empty() && to_upper(FLAGS_aikernelgen) != "OFF";
+}
+
+void set_aikernelgen_config(ov::AnyMap& device_config) {
+    if (FLAGS_aikernelgen.empty()) {
+        return;
+    }
+    device_config["AIKERNELGEN_MODE"] = to_upper(FLAGS_aikernelgen);
+    if (!FLAGS_aikernelgen_cache.empty())
+        device_config["AIKERNELGEN_CACHE_DIR"] = FLAGS_aikernelgen_cache;
+    if (!FLAGS_aikernelgen_home.empty())
+        device_config["AIKERNELGEN_HOME"] = FLAGS_aikernelgen_home;
+    if (!FLAGS_aikernelgen_python.empty())
+        device_config["AIKERNELGEN_PYTHON"] = FLAGS_aikernelgen_python;
+    if (!FLAGS_aikernelgen_granularity.empty())
+        device_config["AIKERNELGEN_GRANULARITY"] = to_upper(FLAGS_aikernelgen_granularity);
+    if (!FLAGS_aikernelgen_requant.empty())
+        device_config["AIKERNELGEN_REQUANT"] = FLAGS_aikernelgen_requant;
+}
+
+struct LatencyStats {
+    double median_us = 0.0;
+    double min_us = 0.0;
+    double avg_us = 0.0;
+    size_t count = 0;
+};
+
+LatencyStats get_latency_stats(std::vector<double> lat_us) {
+    LatencyStats st;
+    if (lat_us.empty())
+        return st;
+    std::sort(lat_us.begin(), lat_us.end());
+    st.count = lat_us.size();
+    st.min_us = lat_us.front();
+    st.median_us = st.count % 2 ? lat_us[st.count / 2] : (lat_us[st.count / 2 - 1] + lat_us[st.count / 2]) / 2;
+    double sum = 0.0;
+    for (auto v : lat_us)
+        sum += v;
+    st.avg_us = sum / st.count;
+    return st;
+}
+
+double max_abs_diff(const ov::Tensor& a, const ov::Tensor& b) {
+    if (a.get_element_type() != b.get_element_type() || a.get_size() != b.get_size())
+        return -1.0;
+    double diff = 0.0;
+    auto update = [&](const auto* pa, const auto* pb) {
+        for (size_t i = 0; i < a.get_size(); ++i)
+            diff = std::max(diff, std::abs(static_cast<double>(pa[i]) - static_cast<double>(pb[i])));
+    };
+    const auto type = a.get_element_type();
+    if (type == ov::element::i8) {
+        update(a.data<const int8_t>(), b.data<const int8_t>());
+    } else if (type == ov::element::u8) {
+        update(a.data<const uint8_t>(), b.data<const uint8_t>());
+    } else if (type == ov::element::f32) {
+        update(a.data<const float>(), b.data<const float>());
+    } else {
+        return -1.0;
+    }
+    return diff;
+}
+
+struct AikgGraphInfo {
+    size_t aikg_nodes = 0;
+    size_t other_nodes = 0;
+    std::vector<std::string> kernel_dirs;
+};
+
+AikgGraphInfo inspect_runtime_graph(const ov::CompiledModel& compiled) {
+    AikgGraphInfo info;
+    for (const auto& op : compiled.get_runtime_model()->get_ordered_ops()) {
+        const auto& rt = op->get_rt_info();
+        const auto layer_type = rt.at("layerType").as<std::string>();
+        if (layer_type == "AiKernelGen") {
+            ++info.aikg_nodes;
+            info.kernel_dirs.push_back(rt.count("aikernelgen_dir") ? rt.at("aikernelgen_dir").as<std::string>()
+                                                                   : std::string("?"));
+        } else if (layer_type != "Input" && layer_type != "Output") {
+            ++info.other_nodes;
+        }
+    }
+    return info;
+}
+
+void print_kernel_meta(const std::string& kernel_dir) {
+    std::ifstream meta_file(kernel_dir + "/meta.json");
+    if (!meta_file) {
+        slog::info << "  " << kernel_dir << ": meta.json not found" << slog::endl;
+        return;
+    }
+    try {
+        const auto meta = nlohmann::json::parse(meta_file);
+        auto str = [&](const char* k) {
+            return meta.contains(k) && !meta[k].is_null()
+                       ? (meta[k].is_string() ? meta[k].get<std::string>() : meta[k].dump())
+                       : std::string("n/a");
+        };
+        std::string standalone = "n/a (kernel built without bench)";
+        const auto& lat = meta.contains("standalone_latency_ns") ? meta["standalone_latency_ns"] : nlohmann::json();
+        if (lat.is_object()) {
+            standalone = "p50 " + double_to_string(lat.value("p50", 0.0)) + " ns, min " +
+                         double_to_string(lat.value("min", 0.0)) + " ns";
+        }
+        slog::info << "  " << kernel_dir << ": source " << str("source") << ", requant " << str("requant") << ", info "
+                   << str("info") << ", standalone latency " << standalone << slog::endl;
+    } catch (const std::exception& ex) {
+        slog::warn << "Cannot parse " << kernel_dir << "/meta.json: " << ex.what() << slog::endl;
+    }
+}
+
+struct CompareVariant {
+    std::string name;
+    ov::CompiledModel compiled;
+    ov::InferRequest req;
+    AikgGraphInfo graph;
+    std::vector<double> lat_us;
+};
+
+// Compares stock OpenVINO (AIKERNELGEN_MODE=OFF) with the aikernelgen-compiled model and, with
+// -aikernelgen_compare_all, with both granularities: interleaved sync latency on the same inputs/thread settings and
+// max abs output differences.
+void compare_aikernelgen_with_stock(ov::Core& core,
+                                    const std::shared_ptr<ov::Model>& model,
+                                    const std::string& device_name,
+                                    const ov::AnyMap& device_config,
+                                    ov::CompiledModel& aikg_compiled,
+                                    const std::map<std::string, ov::TensorVector>& inputs_data,
+                                    double duration_ms) {
+    const std::string sep(78, '=');
+    const auto granularity =
+        FLAGS_aikernelgen_granularity.empty() ? std::string("STITCHED") : to_upper(FLAGS_aikernelgen_granularity);
+    slog::info << sep << slog::endl;
+    slog::info << "aikernelgen vs stock OpenVINO (mode " << to_upper(FLAGS_aikernelgen) << ", granularity "
+               << granularity << ")" << slog::endl;
+
+    const auto main_graph = inspect_runtime_graph(aikg_compiled);
+    if (main_graph.aikg_nodes == 0 || model == nullptr) {
+        slog::warn << (model == nullptr ? "No ov::Model available (compiled blob / -load_from_file), "
+                                        : "The runtime graph contains NO AiKernelGen node: tokenization fell back to "
+                                          "the stock CPU path (see the [AIKERNELGEN] warning above), ")
+                   << "no comparison performed." << slog::endl;
+        slog::info << sep << slog::endl;
+        return;
+    }
+
+    std::vector<CompareVariant> variants;
+    auto add_variant = [&](const std::string& name, ov::CompiledModel compiled) {
+        CompareVariant v{name, compiled, compiled.create_infer_request(), inspect_runtime_graph(compiled), {}};
+        variants.push_back(std::move(v));
+    };
+    auto stock_config = device_config;
+    stock_config["AIKERNELGEN_MODE"] = std::string("OFF");
+    add_variant("stock", core.compile_model(model, device_name, stock_config));
+    if (FLAGS_aikernelgen_compare_all) {
+        for (const std::string g : {"STITCHED", "PER_KERNEL"}) {
+            if (g == granularity) {
+                add_variant(g, aikg_compiled);
+            } else {
+                auto config = device_config;
+                config["AIKERNELGEN_GRANULARITY"] = g;
+                add_variant(g, core.compile_model(model, device_name, config));
+            }
+        }
+    } else {
+        add_variant(granularity, aikg_compiled);
+    }
+    for (size_t v = 1; v < variants.size(); ++v) {
+        const auto& g = variants[v].graph;
+        slog::info << "Runtime graph " << variants[v].name << ": " << g.aikg_nodes << " AiKernelGen node(s), "
+                   << g.other_nodes << " other compute node(s)"
+                   << (g.aikg_nodes == 0 ? " -- FELL BACK to the stock path" : "") << slog::endl;
+        for (const auto& dir : g.kernel_dirs)
+            print_kernel_meta(dir);
+    }
+
+    size_t num_sets = 1;
+    for (const auto& item : inputs_data)
+        num_sets = std::max(num_sets, item.second.size());
+    auto set_inputs = [&](size_t i) {
+        for (const auto& item : inputs_data) {
+            const auto& t = item.second[i % item.second.size()];
+            for (auto& v : variants)
+                v.req.set_tensor(item.first, t);
+        }
+    };
+
+    // max abs output diff of each variant vs stock, and of PER_KERNEL vs STITCHED
+    std::vector<std::pair<size_t, size_t>> pairs;
+    for (size_t v = 1; v < variants.size(); ++v)
+        pairs.emplace_back(v, 0);
+    if (variants.size() == 3)
+        pairs.emplace_back(2, 1);
+    std::vector<double> max_diff(pairs.size(), 0.0);
+    auto compare_outputs = [&]() {
+        for (auto& v : variants)
+            v.req.infer();
+        for (size_t p = 0; p < pairs.size(); ++p) {
+            for (size_t o = 0; o < aikg_compiled.outputs().size(); ++o) {
+                const double d = max_abs_diff(variants[pairs[p].first].req.get_output_tensor(o),
+                                              variants[pairs[p].second].req.get_output_tensor(o));
+                max_diff[p] = (d < 0 || max_diff[p] < 0) ? -1.0 : std::max(max_diff[p], d);
+            }
+        }
+    };
+    for (size_t i = 0; i < num_sets; ++i) {
+        set_inputs(i);
+        compare_outputs();
+    }
+    // int8 models: additionally compare on extremes and fixed-seed random inputs
+    size_t extra_sets = 0;
+    const bool all_i8 = std::all_of(aikg_compiled.inputs().begin(), aikg_compiled.inputs().end(), [](const auto& in) {
+        return in.get_element_type() == ov::element::i8 && in.get_partial_shape().is_static();
+    });
+    if (all_i8) {
+        std::mt19937 gen(42);
+        std::uniform_int_distribution<int> dist(-128, 127);
+        for (size_t i = 0; i < 1002; ++i, ++extra_sets) {
+            for (const auto& in : aikg_compiled.inputs()) {
+                ov::Tensor t(ov::element::i8, in.get_shape());
+                auto* p = t.data<int8_t>();
+                for (size_t k = 0; k < t.get_size(); ++k)
+                    p[k] = static_cast<int8_t>(i == 0 ? -128 : (i == 1 ? 127 : dist(gen)));
+                for (auto& v : variants)
+                    v.req.set_tensor(in, t);
+            }
+            compare_outputs();
+        }
+    }
+
+    // interleave blocks of all variants (round robin) for the same total time as the main measurement
+    constexpr size_t block = 100;
+    const double budget_ms = std::max(duration_ms, 1000.0) * static_cast<double>(variants.size() - 1);
+    auto t_start = Time::now();
+    size_t iter = 0;
+    while (get_duration_ms_till_now(t_start) < budget_ms) {
+        set_inputs(iter / block);
+        for (auto& v : variants) {
+            for (size_t k = 0; k < block; ++k) {
+                const auto t0 = std::chrono::steady_clock::now();
+                v.req.infer();
+                v.lat_us.push_back(
+                    std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count());
+            }
+        }
+        iter += block;
+    }
+    const auto stock = get_latency_stats(variants[0].lat_us);
+    slog::info << "Latency (" << iter / block << " interleaved rounds of " << block
+               << " sync infers per variant):" << slog::endl;
+    for (const auto& v : variants) {
+        const auto s = get_latency_stats(v.lat_us);
+        std::ostringstream line;
+        line << "  " << std::left << std::setw(11) << v.name << " median " << std::right << std::setw(8)
+             << double_to_string(s.median_us) << " us, min " << std::setw(8) << double_to_string(s.min_us)
+             << " us, avg " << std::setw(8) << double_to_string(s.avg_us) << " us, speedup vs stock (median) "
+             << double_to_string(s.median_us > 0 ? stock.median_us / s.median_us : 0.0) << "x";
+        slog::info << line.str() << slog::endl;
+    }
+    const std::string inputs_desc = std::to_string(num_sets) + " benchmark input set(s)" +
+                                    (extra_sets ? " + 2 extreme + 1000 random int8 inputs" : "");
+    for (size_t p = 0; p < pairs.size(); ++p) {
+        slog::info << "Max abs output diff " << variants[pairs[p].first].name << " vs "
+                   << variants[pairs[p].second].name << ": "
+                   << (max_diff[p] < 0 ? std::string("n/a (unsupported output type)") : double_to_string(max_diff[p]))
+                   << " (over " << inputs_desc << ")" << slog::endl;
+    }
+    slog::info << sep << slog::endl;
 }
 }  // namespace
 
@@ -612,6 +899,10 @@ int main(int argc, char* argv[]) {
         ov::AnyMap device_config = {};
         if (result != config.end())
             device_config = result->second;
+        if (device_name == "CPU")
+            set_aikernelgen_config(device_config);
+        else if (aikernelgen_enabled())
+            slog::warn << "-aikernelgen is only supported for -d CPU, ignored" << slog::endl;
         size_t batchSize = FLAGS_b;
         ov::element::Type type = ov::element::dynamic;
         std::string topology_name = "";
@@ -641,6 +932,7 @@ int main(int argc, char* argv[]) {
         // require -shape, -data_shape, or -i to be specified.
         const bool compile_only = isFlagSetInCommandLine("niter") && FLAGS_niter == 0;
 
+        std::shared_ptr<ov::Model> aikgModel;
         if (FLAGS_load_from_file && !isNetworkCompiled) {
             if (!FLAGS_mean_values.empty() || !FLAGS_scale_values.empty()) {
                 throw std::runtime_error("--mean_values and --scale_values aren't supported with --load_from_file. "
@@ -850,6 +1142,7 @@ int main(int argc, char* argv[]) {
             next_step();
             auto compile_model_mem_start = get_peak_memory_usage();
             startTime = Time::now();
+            aikgModel = model;
             compiledModel = core.compile_model(model, device_name, device_config);
             duration_ms = get_duration_ms_till_now(startTime);
             auto compile_model_mem_end = get_peak_memory_usage();
@@ -1444,6 +1737,16 @@ int main(int argc, char* argv[]) {
         }
 
         slog::info << "Throughput:          " << double_to_string(fps) << " FPS" << slog::endl;
+
+        if (device_name == "CPU" && aikernelgen_enabled()) {
+            compare_aikernelgen_with_stock(core,
+                                           aikgModel,
+                                           device_name,
+                                           device_config,
+                                           compiledModel,
+                                           inputsData,
+                                           totalDuration);
+        }
 
     } catch (const std::exception& ex) {
         slog::err << ex.what() << slog::endl;

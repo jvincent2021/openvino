@@ -651,6 +651,7 @@ std::string Node::getPrimitiveDescriptorType() const {
     SEARCH_TYPE(sparse);
     SEARCH_TYPE(acl);
     SEARCH_TYPE(kleidiai);
+    SEARCH_TYPE(aikernelgen);
     SEARCH_TYPE(_dw);
     SEARCH_TYPE(_1x1);
 
