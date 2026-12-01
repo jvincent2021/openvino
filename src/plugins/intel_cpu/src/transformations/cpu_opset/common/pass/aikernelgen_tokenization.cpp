@@ -42,18 +42,9 @@
 #include "openvino/op/reshape.hpp"
 #include "openvino/op/softmax.hpp"
 #include "transformations/cpu_opset/common/op/aikernelgen_subgraph.hpp"
+#include "transformations/utils/utils.hpp"
+#include "utils/aikernelgen_bridge.hpp"
 #include "utils/aikernelgen_kernel.hpp"
-
-#if defined(__linux__)
-#    include <fcntl.h>
-#    include <signal.h>
-#    include <sys/file.h>
-#    include <sys/stat.h>
-#    include <sys/wait.h>
-#    include <unistd.h>
-
-extern char** environ;  // NOLINT(readability-redundant-declaration)
-#endif
 
 namespace ov::intel_cpu {
 
@@ -61,31 +52,7 @@ namespace {
 
 namespace fs = std::filesystem;
 using Mode = Config::AiKernelGenMode;
-
-constexpr int template_timeout_s = 600;
-constexpr int default_agent_budget_s = 900;
-constexpr int agent_timeout_margin_s = 300;
-
-void log_warning(const std::string& msg) {
-    std::cerr << "[AIKERNELGEN] WARNING: " << msg << " -> using the stock CPU plugin path" << '\n';
-}
-
-void log_info(const std::string& msg) {
-    std::cerr << "[AIKERNELGEN] " << msg << '\n';
-}
-
-const char* mode_name(Mode mode) {
-    switch (mode) {
-    case Mode::Template:
-        return "TEMPLATE";
-    case Mode::Async:
-        return "ASYNC";
-    case Mode::Agent:
-        return "AGENT";
-    default:
-        return "OFF";
-    }
-}
+using namespace aikg;
 
 // ---------------------------------------------------------------------------------------------------------------
 // Pattern matching / contract extraction
@@ -109,6 +76,7 @@ struct FcLayer {
 };
 
 struct MlpChain {
+    size_t batch = 1;
     size_t input_size = 0;
     QuantParams input_q;
     std::vector<FcLayer> layers;
@@ -234,9 +202,10 @@ MlpChain match_chain(const std::shared_ptr<ov::op::v0::Parameter>& param) {
         throw MatchError("Parameter '" + param->get_friendly_name() + "' has dynamic shape " + pshape.to_string());
     }
     const auto& shape = param->get_shape();
-    if (shape.size() != 2 || shape[0] != 1 || shape[1] == 0) {
-        throw MatchError("Parameter shape " + shape.to_string() + " is not [1,K] (batch 1 only)");
+    if (shape.size() != 2 || shape[0] == 0 || shape[1] == 0) {
+        throw MatchError("Parameter shape " + shape.to_string() + " is not [B,K]");
     }
+    chain.batch = shape[0];
     chain.input_size = shape[1];
 
     // Input dequantization: Convert(f32) -> FQ(in [-128,127] -> out [ol, oh])
@@ -264,9 +233,9 @@ MlpChain match_chain(const std::shared_ptr<ov::op::v0::Parameter>& param) {
             break;
         }
         if (ov::is_type<ov::op::v1::Reshape>(next)) {
-            if (!has_static_shape(next->output(0), ov::Shape{1, cur_size})) {
-                throw MatchError("Reshape '" + next->get_friendly_name() + "' output is not static [1," +
-                                 std::to_string(cur_size) + "]");
+            if (!has_static_shape(next->output(0), ov::Shape{chain.batch, cur_size})) {
+                throw MatchError("Reshape '" + next->get_friendly_name() + "' output is not static [" +
+                                 std::to_string(chain.batch) + "," + std::to_string(cur_size) + "]");
             }
             chain.nodes.push_back(next);
             next = sole_consumer(next->output(0), "Reshape");
@@ -289,8 +258,8 @@ MlpChain match_chain(const std::shared_ptr<ov::op::v0::Parameter>& param) {
         FcLayer layer;
         layer.in = cur_size;
         parse_weights(matmul->get_input_node_shared_ptr(1), layer);
-        if (!has_static_shape(matmul->output(0), ov::Shape{1, layer.out})) {
-            throw MatchError(lname + ": output is not static [1,N]");
+        if (!has_static_shape(matmul->output(0), ov::Shape{chain.batch, layer.out})) {
+            throw MatchError(lname + ": output is not static [B,N]");
         }
         chain.nodes.push_back(matmul);
 
@@ -403,14 +372,15 @@ size_t append_blob(std::vector<uint8_t>& blob, const std::vector<T>& data) {
 
 // Contract for an MLP segment: `layers` (possibly empty) applied to an input quantized with (input_size, input_q),
 // optionally followed by Softmax.
-void serialize_contract(size_t input_size,
+void serialize_contract(size_t batch,
+                        size_t input_size,
                         const QuantParams& input_q,
                         const std::vector<const FcLayer*>& layers,
                         const std::optional<QuantParams>& softmax_q,
                         std::string& json,
                         std::vector<uint8_t>& blob) {
     std::ostringstream js;
-    js << R"({"version":1,"kind":"mlp_chain_int8","batch":1,"input":{"size":)" << input_size << ','
+    js << R"({"version":1,"kind":"mlp_chain_int8","batch":)" << batch << R"(,"input":{"size":)" << input_size << ','
        << quant_json(input_q) << R"(},"layers":[)";
     for (size_t i = 0; i < layers.size(); ++i) {
         const auto& l = *layers[i];
@@ -434,290 +404,15 @@ void serialize_contract(size_t input_size,
     json = js.str();
 }
 
-uint64_t fnv1a64(const uint8_t* data, size_t size, uint64_t h = 0xcbf29ce484222325ULL) {
-    for (size_t i = 0; i < size; ++i) {
-        h ^= data[i];
-        h *= 0x100000001b3ULL;
-    }
-    return h;
-}
-
-std::string hex16(uint64_t v) {
-    char buf[17];
-    std::snprintf(buf, sizeof(buf), "%016llx", static_cast<unsigned long long>(v));
-    return buf;
-}
-
-// ---------------------------------------------------------------------------------------------------------------
-// Files
-// ---------------------------------------------------------------------------------------------------------------
-
-bool read_file(const fs::path& path, std::string& out) {
-    std::ifstream f(path, std::ios::binary);
-    if (!f) {
-        return false;
-    }
-    out.assign(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
-    return static_cast<bool>(f) || f.eof();
-}
-
-// Writes `path` atomically (temp file + rename) unless it already exists.
-void write_file_once(const fs::path& path, const void* data, size_t size) {
-    std::error_code ec;
-    if (fs::exists(path, ec)) {
-        return;
-    }
-    const auto tmp = path.string() + ".tmp." + std::to_string(::getpid()) + "." +
-                     std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
-    {
-        std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
-        f.write(static_cast<const char*>(data), static_cast<std::streamsize>(size));
-        if (!f) {
-            fs::remove(tmp, ec);
-            throw std::runtime_error("cannot write " + tmp);
-        }
-    }
-    fs::rename(tmp, path, ec);
-    if (ec) {
-        fs::remove(tmp, ec);
-        throw std::runtime_error("cannot rename " + tmp + " -> " + path.string());
-    }
-}
-
-// Minimal extraction of a top-level string field from meta.json (no JSON dependency in the plugin).
-std::string meta_string(const fs::path& dir, const std::string& field) {
-    std::string meta;
-    if (!read_file(dir / "meta.json", meta)) {
-        return {};
-    }
-    const auto pos = meta.find("\"" + field + "\"");
-    if (pos == std::string::npos) {
-        return {};
-    }
-    const auto colon = meta.find(':', pos);
-    const auto q1 = colon == std::string::npos ? colon : meta.find_first_not_of(" \t\r\n", colon + 1);
-    if (q1 == std::string::npos || meta[q1] != '"') {
-        return {};
-    }
-    const auto q2 = meta.find('"', q1 + 1);
-    return q2 == std::string::npos ? std::string{} : meta.substr(q1 + 1, q2 - q1 - 1);
-}
-
-std::string env_or(const char* name, const std::string& fallback) {
-    const char* v = std::getenv(name);
-    return (v != nullptr && *v != '\0') ? std::string(v) : fallback;
-}
-
-// ---------------------------------------------------------------------------------------------------------------
-// Bridge process management (fork/exec with an argv array; never via a shell)
-// ---------------------------------------------------------------------------------------------------------------
-
-struct Bridge {
-    std::string python;
-    std::vector<std::string> env;  // full child environment, PYTHONPATH extended with the bridge home
-
-    std::string requant;
-    std::vector<std::string> build_argv(const fs::path& dir, const char* mode) const {
-        std::vector<std::string> argv{python, "-m", "ovaikg", "build", "--dir", dir.string(), "--mode", mode};
-        if (!requant.empty()) {
-            argv.insert(argv.end(), {"--requant", requant});
-        }
-        return argv;
-    }
-};
-
-Bridge make_bridge(const Config::AiKernelGenConfig& cfg) {
-    Bridge b;
-    b.requant = cfg.requant;
-    const std::string home = cfg.home.empty() ? env_or("OVAIKG_HOME", "") : cfg.home;
-    b.python = cfg.python.empty() ? env_or("OVAIKG_PYTHON", "") : cfg.python;
-    if (b.python.empty()) {
-        std::error_code ec;
-        const auto venv_python = fs::path(home) / ".venv" / "bin" / "python";
-        b.python = (!home.empty() && fs::exists(venv_python, ec)) ? venv_python.string() : "python3";
-    }
-#if defined(__linux__)
-    bool has_pythonpath = false;
-    for (char** e = environ; e != nullptr && *e != nullptr; ++e) {
-        std::string kv(*e);
-        if (kv.rfind("PYTHONPATH=", 0) == 0) {
-            has_pythonpath = true;
-            if (!home.empty()) {
-                kv = "PYTHONPATH=" + home + (kv.size() > 11 ? ":" + kv.substr(11) : "");
-            }
-        }
-        b.env.push_back(std::move(kv));
-    }
-    if (!has_pythonpath && !home.empty()) {
-        b.env.push_back("PYTHONPATH=" + home);
-    }
-#endif
-    return b;
-}
-
-#if defined(__linux__)
-std::vector<char*> to_cstrings(std::vector<std::string>& v) {
-    std::vector<char*> res;
-    res.reserve(v.size() + 1);
-    for (auto& s : v) {
-        res.push_back(s.data());
-    }
-    res.push_back(nullptr);
-    return res;
-}
-
-struct Fd {
-    int fd = -1;
-    explicit Fd(int f) : fd(f) {}
-    Fd(const Fd&) = delete;
-    Fd& operator=(const Fd&) = delete;
-    ~Fd() {
-        if (fd >= 0) {
-            ::close(fd);
-        }
-    }
-};
-
-// Runs the bridge synchronously; stdout/stderr are appended to `log_path`. Returns an empty string on success.
-std::string run_sync(std::vector<std::string> argv,
-                     std::vector<std::string> env,
-                     const fs::path& log_path,
-                     int timeout_s) {
-    auto c_argv = to_cstrings(argv);
-    auto c_env = to_cstrings(env);
-    Fd log_fd(::open(log_path.c_str(), O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644));
-    Fd null_fd(::open("/dev/null", O_RDONLY | O_CLOEXEC));
-    if (log_fd.fd < 0 || null_fd.fd < 0) {
-        return "cannot open " + log_path.string();
-    }
-    const pid_t pid = ::fork();
-    if (pid < 0) {
-        return std::string("fork failed: ") + std::strerror(errno);
-    }
-    if (pid == 0) {
-        ::setpgid(0, 0);  // own process group so that a timeout kills the bridge and its compilers
-        ::dup2(null_fd.fd, STDIN_FILENO);
-        ::dup2(log_fd.fd, STDOUT_FILENO);
-        ::dup2(log_fd.fd, STDERR_FILENO);
-        ::execvpe(c_argv[0], c_argv.data(), c_env.data());
-        _exit(127);
-    }
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(timeout_s);
-    int status = 0;
-    while (true) {
-        const pid_t r = ::waitpid(pid, &status, WNOHANG);
-        if (r == pid) {
-            break;
-        }
-        if (r < 0 && errno != EINTR) {
-            return std::string("waitpid failed: ") + std::strerror(errno);
-        }
-        if (std::chrono::steady_clock::now() > deadline) {
-            ::kill(-pid, SIGKILL);
-            ::waitpid(pid, &status, 0);
-            return "bridge timed out after " + std::to_string(timeout_s) + " s (see " + log_path.string() + ")";
-        }
-        ::usleep(10000);
-    }
-    if (WIFEXITED(status) && WEXITSTATUS(status) == 0) {
-        return {};
-    }
-    const std::string how = WIFEXITED(status) ? "exit code " + std::to_string(WEXITSTATUS(status))
-                                              : "signal " + std::to_string(WTERMSIG(status));
-    return "bridge '" + argv[0] + " -m ovaikg build --mode " + argv[7] + "' failed with " + how +
-           (WIFEXITED(status) && WEXITSTATUS(status) == 127 ? " (python not found?)" : "") + " (see " +
-           log_path.string() + ")";
-}
-
-// Launches the bridge fully detached (double fork + setsid). The child keeps an flock on `lock_path` for its whole
-// lifetime, so at most one detached build runs per kernel directory. Returns an empty string on success.
-std::string spawn_detached(std::vector<std::string> argv,
-                           std::vector<std::string> env,
-                           const fs::path& log_path,
-                           const fs::path& lock_path,
-                           const fs::path& pid_path,
-                           bool& already_running,
-                           bool& already_finished) {
-    already_running = false;
-    already_finished = false;
-    auto c_argv = to_cstrings(argv);
-    auto c_env = to_cstrings(env);
-    Fd lock_fd(::open(lock_path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0644));
-    if (lock_fd.fd < 0) {
-        return "cannot open " + lock_path.string();
-    }
-    if (::flock(lock_fd.fd, LOCK_EX | LOCK_NB) != 0) {
-        already_running = true;
-        return {};
-    }
-    std::error_code ec;
-    if (fs::exists(log_path, ec)) {
-        already_finished = true;
-        return {};
-    }
-    Fd log_fd(::open(log_path.c_str(), O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644));
-    Fd null_fd(::open("/dev/null", O_RDONLY | O_CLOEXEC));
-    Fd pid_fd(::open(pid_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644));
-    if (log_fd.fd < 0 || null_fd.fd < 0 || pid_fd.fd < 0) {
-        return "cannot open " + log_path.string() + " / " + pid_path.string();
-    }
-    const pid_t pid = ::fork();
-    if (pid < 0) {
-        return std::string("fork failed: ") + std::strerror(errno);
-    }
-    if (pid == 0) {
-        ::setsid();
-        const pid_t grandchild = ::fork();
-        if (grandchild != 0) {
-            _exit(grandchild > 0 ? 0 : 1);
-        }
-        ::dup2(null_fd.fd, STDIN_FILENO);
-        ::dup2(log_fd.fd, STDOUT_FILENO);
-        ::dup2(log_fd.fd, STDERR_FILENO);
-        ::fcntl(lock_fd.fd, F_SETFD, 0);  // keep holding the lock across exec
-        char buf[24];
-        int n = 0;
-        for (auto v = static_cast<unsigned long>(::getpid()); v != 0 || n == 0; v /= 10) {
-            buf[n++] = static_cast<char>('0' + v % 10);
-        }
-        char line[24];
-        for (int i = 0; i < n; ++i) {
-            line[i] = buf[n - 1 - i];
-        }
-        line[n] = '\n';
-        [[maybe_unused]] auto written = ::write(pid_fd.fd, line, n + 1);
-        ::execvpe(c_argv[0], c_argv.data(), c_env.data());
-        _exit(127);
-    }
-    int status = 0;
-    while (::waitpid(pid, &status, 0) < 0 && errno == EINTR) {
-    }
-    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
-        return "detached launch failed";
-    }
-    return {};
-}
-#endif
-
 // ---------------------------------------------------------------------------------------------------------------
 
 std::string chain_summary(const MlpChain& chain) {
-    std::string s = std::to_string(chain.input_size);
+    std::string s =
+        (chain.batch != 1 ? "B" + std::to_string(chain.batch) + " " : std::string{}) + std::to_string(chain.input_size);
     for (const auto& l : chain.layers) {
         s += "->" + std::to_string(l.out);
     }
     return s + (chain.softmax_q ? "+softmax" : "");
-}
-
-fs::path resolve_cache_dir(const Config::AiKernelGenConfig& cfg) {
-    if (!cfg.cacheDir.empty()) {
-        return cfg.cacheDir;
-    }
-    const auto env = env_or("OVAIKG_CACHE_DIR", "");
-    if (!env.empty()) {
-        return env;
-    }
-    return fs::path(env_or("HOME", ".")) / ".cache" / "ov_aikernelgen";
 }
 
 // One kernel to build: its contract and the graph nodes it replaces.
@@ -739,7 +434,7 @@ std::vector<KernelSpec> make_specs(const MlpChain& chain, Config::AiKernelGenGra
         for (const auto& l : chain.layers) {
             layers.push_back(&l);
         }
-        serialize_contract(chain.input_size, chain.input_q, layers, chain.softmax_q, spec.json, spec.blob);
+        serialize_contract(chain.batch, chain.input_size, chain.input_q, layers, chain.softmax_q, spec.json, spec.blob);
         spec.in_size = chain.input_size;
         spec.out_size = chain.layers.back().out;
         spec.label = "stitched " + chain_summary(chain);
@@ -754,7 +449,8 @@ std::vector<KernelSpec> make_specs(const MlpChain& chain, Config::AiKernelGenGra
         const auto& l = chain.layers[i];
         const bool last = i + 1 == chain.layers.size();
         KernelSpec spec;
-        serialize_contract(l.in,
+        serialize_contract(chain.batch,
+                           l.in,
                            i == 0 ? chain.input_q : chain.layers[i - 1].out_q,
                            {&l},
                            std::nullopt,
@@ -773,7 +469,7 @@ std::vector<KernelSpec> make_specs(const MlpChain& chain, Config::AiKernelGenGra
     if (chain.softmax_q) {
         const auto& l = chain.layers.back();
         KernelSpec spec;
-        serialize_contract(l.out, l.out_q, {}, chain.softmax_q, spec.json, spec.blob);
+        serialize_contract(chain.batch, l.out, l.out_q, {}, chain.softmax_q, spec.json, spec.blob);
         spec.in_size = l.out;
         spec.out_size = l.out;
         spec.label = "softmax " + std::to_string(l.out);
@@ -794,13 +490,7 @@ struct KernelBuild {
 #if defined(__linux__)
 std::vector<std::string> agent_argv(const Bridge& bridge, const fs::path& dir, const Config::AiKernelGenConfig& cfg) {
     auto argv = bridge.build_argv(dir, "agent");
-    argv.insert(argv.end(), {"--model", cfg.agentModel});
-    if (cfg.agentMaxAttempts > 0) {
-        argv.insert(argv.end(), {"--max-attempts", std::to_string(cfg.agentMaxAttempts)});
-    }
-    if (cfg.agentTimeBudgetS > 0) {
-        argv.insert(argv.end(), {"--time-budget-s", std::to_string(cfg.agentTimeBudgetS)});
-    }
+    Bridge::add_agent_args(argv, cfg);
     return argv;
 }
 
@@ -808,13 +498,10 @@ std::vector<std::string> agent_argv(const Bridge& bridge, const fs::path& dir, c
 // Throws std::runtime_error on failure.
 KernelBuild obtain_kernel(const KernelSpec& spec, const Config::AiKernelGenConfig& cfg, const Bridge& bridge) {
     KernelBuild kb;
-    uint64_t h = fnv1a64(spec.blob.data(),
-                         spec.blob.size(),
-                         fnv1a64(reinterpret_cast<const uint8_t*>(spec.json.data()), spec.json.size()));
+    uint64_t h = fnv1a64(spec.blob.data(), spec.blob.size(), fnv1a64(spec.json));
     if (!cfg.requant.empty()) {
         // kernels built with an explicit requant mode must not share a directory with other modes
-        const std::string salt = "requant=" + cfg.requant;
-        h = fnv1a64(reinterpret_cast<const uint8_t*>(salt.data()), salt.size(), h);
+        h = fnv1a64("requant=" + cfg.requant, h);
     }
     kb.key = hex16(h);
     kb.dir = resolve_cache_dir(cfg) / kb.key;
@@ -850,20 +537,9 @@ KernelBuild obtain_kernel(const KernelSpec& spec, const Config::AiKernelGenConfi
         }
     }
 
-    // Load a content-addressed private copy: dlopen() caches libraries by path, so loading "kernel.so" directly
-    // would keep returning a stale library after the bridge atomically replaced it.
-    std::string so_bytes;
-    if (!read_file(so_path, so_bytes) || so_bytes.empty()) {
-        throw std::runtime_error("no kernel.so in " + dir.string() + " after the bridge build");
-    }
-    const fs::path loaded_dir = dir / "loaded";
-    fs::create_directories(loaded_dir, ec);
-    kb.loaded_so =
-        loaded_dir /
-        ("kernel-" + hex16(fnv1a64(reinterpret_cast<const uint8_t*>(so_bytes.data()), so_bytes.size())) + ".so");
-    write_file_once(kb.loaded_so, so_bytes.data(), so_bytes.size());
+    kb.loaded_so = private_kernel_copy(so_path, dir);
     std::string error;
-    if (!load_aikg_kernel(kb.loaded_so.string(), error)) {
+    if (!load_aikg_kernel(kb.loaded_so.string(), 1, error)) {
         throw std::runtime_error(error);
     }
     return kb;
@@ -926,12 +602,13 @@ void tokenize_chain(const MlpChain& chain, const Config::AiKernelGenConfig& cfg)
     for (size_t i = 0; i < specs.size(); ++i) {
         const auto& spec = specs[i];
         const auto& kb = builds[i];
-        op = std::make_shared<AiKernelGenSubgraph>(cur,
+        op = std::make_shared<AiKernelGenSubgraph>(ov::OutputVector{cur},
                                                    kb.loaded_so.string(),
                                                    kb.dir.string(),
                                                    kb.key,
-                                                   static_cast<int64_t>(spec.in_size),
-                                                   static_cast<int64_t>(spec.out_size));
+                                                   1,
+                                                   ov::element::i8,
+                                                   std::vector<ov::Shape>{ov::Shape{chain.batch, spec.out_size}});
         op->set_friendly_name(spec.name);
         ov::copy_runtime_info(spec.nodes, op);
         cur = op->output(0);
@@ -963,6 +640,9 @@ bool AiKernelGenTokenization::run_on_model(const std::shared_ptr<ov::Model>& mod
     RUN_ON_MODEL_SCOPE(AiKernelGenTokenization);
     if (m_config.mode == Mode::Off) {
         return false;
+    }
+    if (!ov::op::util::has_op_with_type<ov::op::v0::FakeQuantize>(model)) {
+        return false;  // not a quantized model: left to the contract v2 (float) pass
     }
     bool changed = false;
     std::vector<std::string> mismatches;

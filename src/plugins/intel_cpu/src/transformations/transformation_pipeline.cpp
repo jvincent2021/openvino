@@ -158,6 +158,7 @@
 #include "transformations/low_precision/mark_dequantization_subgraph.hpp"
 
 // CPU specific transformations
+#include "transformations/cpu_opset/common/pass/aikernelgen_plan.hpp"
 #include "transformations/cpu_opset/common/pass/aikernelgen_tokenization.hpp"
 #include "transformations/cpu_opset/common/pass/clamp_bf16_scalar_constants.hpp"
 #include "transformations/cpu_opset/common/pass/disable_bf16_comp_cumsum_sin_gen.hpp"
@@ -471,6 +472,17 @@ void Transformations::UpToLpt() {
     if (useLpt) {
         Lpt(defaultPrecisions);
     }
+}
+
+void Transformations::AiKernelGenPlan() {
+    if (config.aikg.mode == Config::AiKernelGenMode::Off) {
+        return;
+    }
+    // threads of one stream as computed by the streams calculation (calculate_streams) for this compile
+    const int threads = config.streamExecutorConfig.get_threads_per_stream();
+    ov::pass::Manager aikgManager("CPU:AiKernelGenPlan");
+    aikgManager.register_pass<AiKernelGenPlanTokenization>(config.aikg, config.inferencePrecision, threads);
+    aikgManager.run_passes(model);
 }
 
 void Transformations::CpuSpecificOpSet() {

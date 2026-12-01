@@ -348,7 +348,7 @@ cross_compiled_file(${TARGET_NAME}
 )
 
 # system dependencies must go last
-target_link_libraries(${TARGET_NAME} PRIVATE openvino::pugixml)
+target_link_libraries(${TARGET_NAME} PRIVATE openvino::pugixml nlohmann_json::nlohmann_json)
 ov_set_threading_interface_for(${TARGET_NAME})
 
 # must be called after all target_link_libraries
@@ -379,7 +379,7 @@ if(BUILD_SHARED_LIBS)
     target_include_directories(${TARGET_NAME}_obj SYSTEM PUBLIC $<TARGET_PROPERTY:dnnl,INCLUDE_DIRECTORIES>)
     target_include_directories(${TARGET_NAME}_obj SYSTEM PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/thirdparty/onednn/third_party/xbyak)
 
-    set(CPU_OBJ_LINK_SYSTEM LIBRARIES dnnl openvino::pugixml)
+    set(CPU_OBJ_LINK_SYSTEM LIBRARIES dnnl openvino::pugixml nlohmann_json::nlohmann_json)
     if(RISCV64)
         list(APPEND CPU_OBJ_LINK_SYSTEM xbyak_riscv::xbyak_riscv)
     endif()

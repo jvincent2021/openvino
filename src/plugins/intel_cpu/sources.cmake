@@ -603,6 +603,8 @@ set(CPU_PLUGIN_SRCS
     ${CPU_SRC_DIR}/transformations/cpu_opset/common/op/submodel.hpp
     ${CPU_SRC_DIR}/transformations/cpu_opset/common/op/swish_cpu.cpp
     ${CPU_SRC_DIR}/transformations/cpu_opset/common/op/swish_cpu.hpp
+    ${CPU_SRC_DIR}/transformations/cpu_opset/common/pass/aikernelgen_plan.cpp
+    ${CPU_SRC_DIR}/transformations/cpu_opset/common/pass/aikernelgen_plan.hpp
     ${CPU_SRC_DIR}/transformations/cpu_opset/common/pass/aikernelgen_tokenization.cpp
     ${CPU_SRC_DIR}/transformations/cpu_opset/common/pass/aikernelgen_tokenization.hpp
     ${CPU_SRC_DIR}/transformations/cpu_opset/common/pass/align_matmul_input_ranks.cpp
@@ -676,6 +678,8 @@ set(CPU_PLUGIN_SRCS
     ${CPU_SRC_DIR}/transformations/transformation_pipeline.h
     ${CPU_SRC_DIR}/transformations/utils.cpp
     ${CPU_SRC_DIR}/transformations/utils.hpp
+    ${CPU_SRC_DIR}/utils/aikernelgen_bridge.cpp
+    ${CPU_SRC_DIR}/utils/aikernelgen_bridge.hpp
     ${CPU_SRC_DIR}/utils/aikernelgen_kernel.cpp
     ${CPU_SRC_DIR}/utils/aikernelgen_kernel.hpp
     ${CPU_SRC_DIR}/utils/arch_macros.h

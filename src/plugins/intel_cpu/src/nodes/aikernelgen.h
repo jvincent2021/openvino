@@ -11,12 +11,16 @@
 #include "graph_context.h"
 #include "node.h"
 #include "openvino/core/node.hpp"
+#include "openvino/core/type/element_type.hpp"
 #include "utils/aikernelgen_kernel.hpp"
 
 namespace ov::intel_cpu::node {
 
 /**
- * Executes an externally generated (aikernelgen) kernel.so that implements a whole int8 MLP chain.
+ * Executes an externally generated (aikernelgen) kernel.so:
+ *  - ABI v1: a whole int8 MLP chain (or one fused layer of it), one i8 input, one i8 output;
+ *  - ABI v2: a fused float sub-graph with N f32 inputs and M f32 outputs (plain layouts); the kernel may parallelise
+ *    over the stream's own worker threads through the aikg_threads callbacks.
  * Reported implementation type: impl_desc_type::aikernelgen.
  */
 class AiKernelGen : public Node {
@@ -41,6 +45,8 @@ public:
 private:
     std::shared_ptr<AiKgKernel> m_kernel;
     std::string m_kernelDir;
+    std::vector<ov::element::Type> m_inputPrecisions;
+    std::vector<ov::element::Type> m_outputPrecisions;
 };
 
 }  // namespace ov::intel_cpu::node

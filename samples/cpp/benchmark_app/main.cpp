@@ -8,6 +8,7 @@
 #include <cmath>
 #include <fstream>
 #include <iomanip>
+#include <limits>
 #include <map>
 #include <memory>
 #include <random>
@@ -50,6 +51,8 @@
 #elif defined(__APPLE__)
 #include <sys/resource.h>
 #elif defined(__linux__)
+#include <sched.h>
+
 #include <fstream>
 #include <iomanip>
 #include <regex>
@@ -369,6 +372,7 @@ struct LatencyStats {
     double median_us = 0.0;
     double min_us = 0.0;
     double avg_us = 0.0;
+    double p99_us = 0.0;
     size_t count = 0;
 };
 
@@ -380,6 +384,7 @@ LatencyStats get_latency_stats(std::vector<double> lat_us) {
     st.count = lat_us.size();
     st.min_us = lat_us.front();
     st.median_us = st.count % 2 ? lat_us[st.count / 2] : (lat_us[st.count / 2 - 1] + lat_us[st.count / 2]) / 2;
+    st.p99_us = lat_us[std::min(st.count - 1, static_cast<size_t>(std::ceil(0.99 * st.count)) - 1)];
     double sum = 0.0;
     for (auto v : lat_us)
         sum += v;
@@ -387,31 +392,101 @@ LatencyStats get_latency_stats(std::vector<double> lat_us) {
     return st;
 }
 
-double max_abs_diff(const ov::Tensor& a, const ov::Tensor& b) {
-    if (a.get_element_type() != b.get_element_type() || a.get_size() != b.get_size())
-        return -1.0;
-    double diff = 0.0;
-    auto update = [&](const auto* pa, const auto* pb) {
-        for (size_t i = 0; i < a.get_size(); ++i)
-            diff = std::max(diff, std::abs(static_cast<double>(pa[i]) - static_cast<double>(pb[i])));
+// element access as double; returns false for unsupported element types
+bool tensor_values(const ov::Tensor& t, std::vector<double>& out) {
+    out.resize(t.get_size());
+    auto copy = [&](const auto* p) {
+        for (size_t i = 0; i < out.size(); ++i)
+            out[i] = static_cast<double>(static_cast<float>(p[i]));
     };
-    const auto type = a.get_element_type();
-    if (type == ov::element::i8) {
-        update(a.data<const int8_t>(), b.data<const int8_t>());
+    const auto type = t.get_element_type();
+    if (type == ov::element::f32) {
+        copy(t.data<const float>());
+    } else if (type == ov::element::f16) {
+        copy(t.data<const ov::float16>());
+    } else if (type == ov::element::bf16) {
+        copy(t.data<const ov::bfloat16>());
+    } else if (type == ov::element::i8) {
+        copy(t.data<const int8_t>());
     } else if (type == ov::element::u8) {
-        update(a.data<const uint8_t>(), b.data<const uint8_t>());
-    } else if (type == ov::element::f32) {
-        update(a.data<const float>(), b.data<const float>());
+        copy(t.data<const uint8_t>());
+    } else if (type == ov::element::i32) {
+        copy(t.data<const int32_t>());
     } else {
-        return -1.0;
+        return false;
     }
-    return diff;
+    return true;
 }
+
+// Accumulated difference of output `a` against reference `b`:
+//   max_abs = max|a-b|, max_rel = max(|a-b| / max(|b|, 1e-6)), global_rel = max|a-b| / max|b|,
+//   top1 = fraction of rows of a 2-D [rows, classes>1] output whose argmax agrees.
+struct DiffStats {
+    bool supported = true;
+    bool float_type = false;
+    double max_abs = 0.0;
+    double max_rel = 0.0;
+    double max_ref = 0.0;
+    size_t top1_rows = 0;
+    size_t top1_agree = 0;
+
+    double global_rel() const {
+        return max_ref > 0 ? max_abs / max_ref : (max_abs > 0 ? std::numeric_limits<double>::infinity() : 0.0);
+    }
+    void update(const ov::Tensor& a, const ov::Tensor& b) {
+        std::vector<double> va, vb;
+        if (!supported || a.get_size() != b.get_size() || !tensor_values(a, va) || !tensor_values(b, vb)) {
+            supported = false;
+            return;
+        }
+        float_type = b.get_element_type().is_real();
+        for (size_t i = 0; i < va.size(); ++i) {
+            const double d = std::abs(va[i] - vb[i]);
+            max_abs = std::max(max_abs, d);
+            max_rel = std::max(max_rel, d / std::max(std::abs(vb[i]), 1e-6));
+            max_ref = std::max(max_ref, std::abs(vb[i]));
+        }
+        const auto& shape = b.get_shape();
+        if (shape.size() == 2 && shape[1] > 1) {
+            for (size_t r = 0; r < shape[0]; ++r) {
+                const auto ra = va.begin() + r * shape[1];
+                const auto rb = vb.begin() + r * shape[1];
+                top1_agree += std::max_element(ra, ra + shape[1]) - ra == std::max_element(rb, rb + shape[1]) - rb;
+                ++top1_rows;
+            }
+        }
+    }
+    nlohmann::json to_json() const {
+        if (!supported)
+            return nlohmann::json{{"supported", false}};
+        nlohmann::json j{{"max_abs", max_abs}};
+        if (float_type) {
+            j["max_rel"] = max_rel;
+            j["global_rel"] = global_rel();
+        }
+        if (top1_rows)
+            j["top1"] = static_cast<double>(top1_agree) / static_cast<double>(top1_rows);
+        return j;
+    }
+    std::string to_string() const {
+        if (!supported)
+            return "n/a (unsupported output type)";
+        std::ostringstream s;
+        s << "max abs " << std::setprecision(4) << max_abs;
+        if (float_type)
+            s << ", max rel " << max_rel << ", global rel " << global_rel();
+        if (top1_rows)
+            s << ", top-1 agreement " << top1_agree << "/" << top1_rows;
+        return s.str();
+    }
+};
 
 struct AikgGraphInfo {
     size_t aikg_nodes = 0;
     size_t other_nodes = 0;
     std::vector<std::string> kernel_dirs;
+    std::vector<std::string> kernel_names;
+    std::map<std::string, size_t> layer_types;
 };
 
 AikgGraphInfo inspect_runtime_graph(const ov::CompiledModel& compiled) {
@@ -423,36 +498,76 @@ AikgGraphInfo inspect_runtime_graph(const ov::CompiledModel& compiled) {
             ++info.aikg_nodes;
             info.kernel_dirs.push_back(rt.count("aikernelgen_dir") ? rt.at("aikernelgen_dir").as<std::string>()
                                                                    : std::string("?"));
-        } else if (layer_type != "Input" && layer_type != "Output") {
+            info.kernel_names.push_back(op->get_friendly_name());
+        } else if (layer_type != "Input" && layer_type != "Output" && layer_type != "Const") {
             ++info.other_nodes;
         }
+        if (layer_type != "Input" && layer_type != "Output" && layer_type != "Const")
+            ++info.layer_types[layer_type];
     }
     return info;
 }
 
-void print_kernel_meta(const std::string& kernel_dir) {
+nlohmann::json read_kernel_meta(const std::string& kernel_dir) {
     std::ifstream meta_file(kernel_dir + "/meta.json");
-    if (!meta_file) {
-        slog::info << "  " << kernel_dir << ": meta.json not found" << slog::endl;
-        return;
-    }
+    if (!meta_file)
+        return nlohmann::json();
     try {
-        const auto meta = nlohmann::json::parse(meta_file);
-        auto str = [&](const char* k) {
-            return meta.contains(k) && !meta[k].is_null()
-                       ? (meta[k].is_string() ? meta[k].get<std::string>() : meta[k].dump())
-                       : std::string("n/a");
-        };
-        std::string standalone = "n/a (kernel built without bench)";
-        const auto& lat = meta.contains("standalone_latency_ns") ? meta["standalone_latency_ns"] : nlohmann::json();
-        if (lat.is_object()) {
-            standalone = "p50 " + double_to_string(lat.value("p50", 0.0)) + " ns, min " +
-                         double_to_string(lat.value("min", 0.0)) + " ns";
-        }
-        slog::info << "  " << kernel_dir << ": source " << str("source") << ", requant " << str("requant") << ", info "
-                   << str("info") << ", standalone latency " << standalone << slog::endl;
+        return nlohmann::json::parse(meta_file);
     } catch (const std::exception& ex) {
         slog::warn << "Cannot parse " << kernel_dir << "/meta.json: " << ex.what() << slog::endl;
+        return nlohmann::json();
+    }
+}
+
+void print_kernel_meta(const std::string& name, const std::string& kernel_dir, const nlohmann::json& meta) {
+    if (meta.is_null()) {
+        slog::info << "  " << name << " " << kernel_dir << ": meta.json not found" << slog::endl;
+        return;
+    }
+    auto str = [&](const char* k) {
+        return meta.contains(k) && !meta[k].is_null()
+                   ? (meta[k].is_string() ? meta[k].get<std::string>() : meta[k].dump())
+                   : std::string("n/a");
+    };
+    std::string standalone = "n/a (kernel built without bench)";
+    const auto& lat = meta.contains("standalone_latency_ns") ? meta["standalone_latency_ns"] : nlohmann::json();
+    if (lat.is_object()) {
+        standalone = "p50 " + double_to_string(lat.value("p50", 0.0)) + " ns, min " +
+                     double_to_string(lat.value("min", 0.0)) + " ns";
+    }
+    slog::info << "  " << name << " " << kernel_dir << ": source " << str("source") << ", requant " << str("requant")
+               << ", info " << str("info") << ", standalone latency " << standalone << slog::endl;
+}
+
+std::string cpu_affinity_string() {
+#if defined(__linux__)
+    cpu_set_t set;
+    CPU_ZERO(&set);
+    if (sched_getaffinity(0, sizeof(set), &set) != 0)
+        return "n/a";
+    std::string out;
+    for (int c = 0; c < CPU_SETSIZE; ++c) {
+        if (!CPU_ISSET(c, &set))
+            continue;
+        int e = c;
+        while (e + 1 < CPU_SETSIZE && CPU_ISSET(e + 1, &set))
+            ++e;
+        out += (out.empty() ? "" : ",") + std::to_string(c) + (e > c ? "-" + std::to_string(e) : "");
+        c = e;
+    }
+    return out;
+#else
+    return "n/a";
+#endif
+}
+
+template <class T>
+T compiled_property_or(const ov::CompiledModel& compiled, const ov::Property<T>& property, T fallback) {
+    try {
+        return compiled.get_property(property);
+    } catch (const std::exception&) {
+        return fallback;
     }
 }
 
@@ -461,128 +576,255 @@ struct CompareVariant {
     ov::CompiledModel compiled;
     ov::InferRequest req;
     AikgGraphInfo graph;
+    double compile_ms = 0.0;
+    bool timed = true;
     std::vector<double> lat_us;
 };
 
 // Compares stock OpenVINO (AIKERNELGEN_MODE=OFF) with the aikernelgen-compiled model and, with
 // -aikernelgen_compare_all, with both granularities: interleaved sync latency on the same inputs/thread settings and
-// max abs output differences.
+// output differences. Float models are compared on their own fixed-seed inputs (see README) and additionally against
+// stock OpenVINO at f32 when the inference precision is not f32. Optionally writes everything to -aikernelgen_json.
 void compare_aikernelgen_with_stock(ov::Core& core,
                                     const std::shared_ptr<ov::Model>& model,
                                     const std::string& device_name,
                                     const ov::AnyMap& device_config,
                                     ov::CompiledModel& aikg_compiled,
+                                    double aikg_compile_ms,
                                     const std::map<std::string, ov::TensorVector>& inputs_data,
-                                    double duration_ms) {
+                                    double duration_ms,
+                                    double main_fps) {
     const std::string sep(78, '=');
     const auto granularity =
         FLAGS_aikernelgen_granularity.empty() ? std::string("STITCHED") : to_upper(FLAGS_aikernelgen_granularity);
+    const auto precision = compiled_property_or(aikg_compiled, ov::hint::inference_precision, ov::element::dynamic);
+    const auto threads = compiled_property_or(aikg_compiled, ov::inference_num_threads, -1);
+    const auto streams = compiled_property_or(aikg_compiled, ov::num_streams, ov::streams::Num(-1));
+    const auto affinity = cpu_affinity_string();
+    const auto& first_shape = aikg_compiled.input(0).get_partial_shape();
+    const int64_t batch =
+        first_shape.rank().is_static() && first_shape.rank().get_length() > 0 && first_shape[0].is_static()
+            ? first_shape[0].get_length()
+            : -1;
+    nlohmann::json report{{"model", FLAGS_m},
+                          {"mode", to_upper(FLAGS_aikernelgen)},
+                          {"granularity", granularity},
+                          {"requant", FLAGS_aikernelgen_requant},
+                          {"cache_dir", FLAGS_aikernelgen_cache},
+                          {"compare_all", FLAGS_aikernelgen_compare_all},
+                          {"precision", precision.get_type_name()},
+                          {"batch", batch},
+                          {"threads", threads},
+                          {"streams", streams.num},
+                          {"cpu_affinity", affinity},
+                          {"main_throughput_fps", main_fps}};
+    nlohmann::json inputs_json = nlohmann::json::array();
+    for (const auto& in : aikg_compiled.inputs())
+        inputs_json.push_back({{"name", in.get_any_name()},
+                               {"shape", in.get_partial_shape().to_string()},
+                               {"type", in.get_element_type().get_type_name()}});
+    report["inputs"] = inputs_json;
+    auto write_json = [&]() {
+        if (FLAGS_aikernelgen_json.empty())
+            return;
+        std::ofstream f(FLAGS_aikernelgen_json);
+        f << report.dump(1) << std::endl;
+        if (!f)
+            slog::warn << "Cannot write " << FLAGS_aikernelgen_json << slog::endl;
+        else
+            slog::info << "aikernelgen summary written to " << FLAGS_aikernelgen_json << slog::endl;
+    };
+
     slog::info << sep << slog::endl;
     slog::info << "aikernelgen vs stock OpenVINO (mode " << to_upper(FLAGS_aikernelgen) << ", granularity "
                << granularity << ")" << slog::endl;
+    slog::info << "Precision " << precision << ", batch " << batch << ", threads " << threads << ", streams "
+               << streams.num << ", CPU affinity of this process " << affinity << slog::endl;
 
-    const auto main_graph = inspect_runtime_graph(aikg_compiled);
-    if (main_graph.aikg_nodes == 0 || model == nullptr) {
-        slog::warn << (model == nullptr ? "No ov::Model available (compiled blob / -load_from_file), "
-                                        : "The runtime graph contains NO AiKernelGen node: tokenization fell back to "
-                                          "the stock CPU path (see the [AIKERNELGEN] warning above), ")
-                   << "no comparison performed." << slog::endl;
+    if (model == nullptr) {
+        slog::warn << "No ov::Model available (compiled blob / -load_from_file), no comparison performed."
+                   << slog::endl;
+        report["error"] = "no ov::Model available";
+        write_json();
         slog::info << sep << slog::endl;
         return;
     }
 
     std::vector<CompareVariant> variants;
-    auto add_variant = [&](const std::string& name, ov::CompiledModel compiled) {
-        CompareVariant v{name, compiled, compiled.create_infer_request(), inspect_runtime_graph(compiled), {}};
+    auto add_variant = [&](const std::string& name, ov::CompiledModel compiled, double compile_ms, bool timed) {
+        CompareVariant
+            v{name, compiled, compiled.create_infer_request(), inspect_runtime_graph(compiled), compile_ms, timed, {}};
         variants.push_back(std::move(v));
     };
+    auto compile = [&](const ov::AnyMap& config, double& ms) {
+        auto t0 = Time::now();
+        auto compiled = core.compile_model(model, device_name, config);
+        ms = get_duration_ms_till_now(t0);
+        return compiled;
+    };
+    double ms = 0.0;
     auto stock_config = device_config;
     stock_config["AIKERNELGEN_MODE"] = std::string("OFF");
-    add_variant("stock", core.compile_model(model, device_name, stock_config));
+    auto stock = compile(stock_config, ms);
+    add_variant("stock", stock, ms, true);
     if (FLAGS_aikernelgen_compare_all) {
         for (const std::string g : {"STITCHED", "PER_KERNEL"}) {
             if (g == granularity) {
-                add_variant(g, aikg_compiled);
+                add_variant(g, aikg_compiled, aikg_compile_ms, true);
             } else {
                 auto config = device_config;
                 config["AIKERNELGEN_GRANULARITY"] = g;
-                add_variant(g, core.compile_model(model, device_name, config));
+                auto compiled = compile(config, ms);
+                add_variant(g, compiled, ms, true);
             }
         }
     } else {
-        add_variant(granularity, aikg_compiled);
+        add_variant(granularity, aikg_compiled, aikg_compile_ms, true);
     }
-    for (size_t v = 1; v < variants.size(); ++v) {
+    const size_t num_aikg_variants = variants.size() - 1;
+    const bool is_f32 = precision == ov::element::f32 || precision == ov::element::dynamic;
+    const bool all_float_inputs =
+        std::all_of(aikg_compiled.inputs().begin(), aikg_compiled.inputs().end(), [](const auto& in) {
+            return in.get_element_type().is_real() && in.get_partial_shape().is_static();
+        });
+    if (!is_f32 && all_float_inputs) {
+        auto config = stock_config;
+        config[ov::hint::inference_precision.name()] = ov::element::f32;
+        auto compiled = compile(config, ms);
+        add_variant("stock_f32", compiled, ms, false);
+    }
+    for (size_t v = 1; v <= num_aikg_variants; ++v) {
         const auto& g = variants[v].graph;
         slog::info << "Runtime graph " << variants[v].name << ": " << g.aikg_nodes << " AiKernelGen node(s), "
                    << g.other_nodes << " other compute node(s)"
-                   << (g.aikg_nodes == 0 ? " -- FELL BACK to the stock path" : "") << slog::endl;
-        for (const auto& dir : g.kernel_dirs)
-            print_kernel_meta(dir);
+                   << (g.aikg_nodes == 0 ? " -- FELL BACK to the stock path (see the [AIKERNELGEN] warning above)" : "")
+                   << slog::endl;
     }
 
-    size_t num_sets = 1;
-    for (const auto& item : inputs_data)
-        num_sets = std::max(num_sets, item.second.size());
-    auto set_inputs = [&](size_t i) {
-        for (const auto& item : inputs_data) {
-            const auto& t = item.second[i % item.second.size()];
-            for (auto& v : variants)
-                v.req.set_tensor(item.first, t);
+    nlohmann::json variants_json = nlohmann::json::array();
+    for (size_t v = 0; v < variants.size(); ++v) {
+        const auto& g = variants[v].graph;
+        nlohmann::json kernels = nlohmann::json::array();
+        for (size_t k = 0; k < g.kernel_dirs.size(); ++k) {
+            const auto meta = read_kernel_meta(g.kernel_dirs[k]);
+            print_kernel_meta(g.kernel_names[k], g.kernel_dirs[k], meta);
+            nlohmann::json kj{{"node", g.kernel_names[k]}, {"dir", g.kernel_dirs[k]}};
+            for (const char* key : {"source", "requant", "validated", "info", "standalone_latency_ns", "max_abs_err"})
+                if (meta.is_object() && meta.contains(key))
+                    kj[key] = meta[key];
+            kernels.push_back(kj);
         }
-    };
+        variants_json.push_back({{"name", variants[v].name},
+                                 {"aikg_nodes", g.aikg_nodes},
+                                 {"other_nodes", g.other_nodes},
+                                 {"fallback", v > 0 && v <= num_aikg_variants && g.aikg_nodes == 0},
+                                 {"layer_types", g.layer_types},
+                                 {"compile_ms", variants[v].compile_ms},
+                                 {"kernels", kernels}});
+    }
 
-    // max abs output diff of each variant vs stock, and of PER_KERNEL vs STITCHED
-    std::vector<std::pair<size_t, size_t>> pairs;
-    for (size_t v = 1; v < variants.size(); ++v)
-        pairs.emplace_back(v, 0);
-    if (variants.size() == 3)
-        pairs.emplace_back(2, 1);
-    std::vector<double> max_diff(pairs.size(), 0.0);
-    auto compare_outputs = [&]() {
-        for (auto& v : variants)
-            v.req.infer();
-        for (size_t p = 0; p < pairs.size(); ++p) {
-            for (size_t o = 0; o < aikg_compiled.outputs().size(); ++o) {
-                const double d = max_abs_diff(variants[pairs[p].first].req.get_output_tensor(o),
-                                              variants[pairs[p].second].req.get_output_tensor(o));
-                max_diff[p] = (d < 0 || max_diff[p] < 0) ? -1.0 : std::max(max_diff[p], d);
+    // input sets: float models use their own fixed-seed uniform [-1, 1) inputs (benchmark_app's generic random fill is
+    // uniform [0, 255], which saturates typical float networks); others use the benchmark inputs (+ int8 extremes)
+    std::vector<std::vector<std::pair<ov::Output<const ov::Node>, ov::Tensor>>> sets;
+    std::string inputs_desc;
+    if (all_float_inputs) {
+        constexpr size_t float_sets = 100;
+        std::mt19937 gen(42);
+        std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+        for (size_t i = 0; i < float_sets; ++i) {
+            sets.emplace_back();
+            for (const auto& in : aikg_compiled.inputs()) {
+                ov::Tensor f32(ov::element::f32, in.get_shape());
+                auto* p = f32.data<float>();
+                for (size_t k = 0; k < f32.get_size(); ++k)
+                    p[k] = dist(gen);
+                ov::Tensor t(in.get_element_type(), in.get_shape());
+                if (in.get_element_type() == ov::element::f32) {
+                    t = f32;
+                } else {
+                    for (size_t k = 0; k < t.get_size(); ++k) {
+                        if (in.get_element_type() == ov::element::f16)
+                            t.data<ov::float16>()[k] = ov::float16(p[k]);
+                        else if (in.get_element_type() == ov::element::bf16)
+                            t.data<ov::bfloat16>()[k] = ov::bfloat16(p[k]);
+                        else
+                            throw std::runtime_error("unsupported float input type for the aikernelgen comparison");
+                    }
+                }
+                sets.back().emplace_back(in, t);
             }
         }
-    };
-    for (size_t i = 0; i < num_sets; ++i) {
-        set_inputs(i);
-        compare_outputs();
+        inputs_desc = std::to_string(float_sets) + " fixed-seed (42) uniform [-1, 1) float input sets";
+    } else {
+        size_t num_sets = 1;
+        for (const auto& item : inputs_data)
+            num_sets = std::max(num_sets, item.second.size());
+        for (size_t i = 0; i < num_sets; ++i) {
+            sets.emplace_back();
+            for (const auto& item : inputs_data)
+                sets.back().emplace_back(aikg_compiled.input(item.first), item.second[i % item.second.size()]);
+        }
+        inputs_desc = std::to_string(num_sets) + " benchmark input set(s)";
     }
-    // int8 models: additionally compare on extremes and fixed-seed random inputs
-    size_t extra_sets = 0;
+    const size_t timing_sets = sets.size();
     const bool all_i8 = std::all_of(aikg_compiled.inputs().begin(), aikg_compiled.inputs().end(), [](const auto& in) {
         return in.get_element_type() == ov::element::i8 && in.get_partial_shape().is_static();
     });
     if (all_i8) {
         std::mt19937 gen(42);
         std::uniform_int_distribution<int> dist(-128, 127);
-        for (size_t i = 0; i < 1002; ++i, ++extra_sets) {
+        for (size_t i = 0; i < 1002; ++i) {
+            sets.emplace_back();
             for (const auto& in : aikg_compiled.inputs()) {
                 ov::Tensor t(ov::element::i8, in.get_shape());
                 auto* p = t.data<int8_t>();
                 for (size_t k = 0; k < t.get_size(); ++k)
                     p[k] = static_cast<int8_t>(i == 0 ? -128 : (i == 1 ? 127 : dist(gen)));
-                for (auto& v : variants)
-                    v.req.set_tensor(in, t);
+                sets.back().emplace_back(in, t);
             }
-            compare_outputs();
         }
+        inputs_desc += " + 2 extreme + 1000 random int8 inputs";
+    }
+    auto set_inputs = [&](size_t i) {
+        for (const auto& [port, tensor] : sets[i % sets.size()])
+            for (auto& v : variants)
+                v.req.set_tensor(port.get_any_name(), tensor);
+    };
+
+    // output diffs: each aikernelgen variant vs stock (and vs stock_f32), PER_KERNEL vs STITCHED, stock vs stock_f32
+    std::vector<std::pair<size_t, size_t>> pairs;
+    const bool has_f32_ref = variants.size() > num_aikg_variants + 1;
+    for (size_t v = 1; v <= num_aikg_variants; ++v) {
+        pairs.emplace_back(v, 0);
+        if (has_f32_ref)
+            pairs.emplace_back(v, variants.size() - 1);
+    }
+    if (num_aikg_variants == 2)
+        pairs.emplace_back(2, 1);
+    if (has_f32_ref)
+        pairs.emplace_back(0, variants.size() - 1);
+    const size_t num_outputs = aikg_compiled.outputs().size();
+    std::vector<std::vector<DiffStats>> diffs(pairs.size(), std::vector<DiffStats>(num_outputs));
+    for (size_t i = 0; i < sets.size(); ++i) {
+        set_inputs(i);
+        for (auto& v : variants)
+            v.req.infer();
+        for (size_t p = 0; p < pairs.size(); ++p)
+            for (size_t o = 0; o < num_outputs; ++o)
+                diffs[p][o].update(variants[pairs[p].first].req.get_output_tensor(o),
+                                   variants[pairs[p].second].req.get_output_tensor(o));
     }
 
-    // interleave blocks of all variants (round robin) for the same total time as the main measurement
+    // interleave blocks of all timed variants (round robin) for the same total time as the main measurement
     constexpr size_t block = 100;
-    const double budget_ms = std::max(duration_ms, 1000.0) * static_cast<double>(variants.size() - 1);
+    const double budget_ms = std::max(duration_ms, 1000.0) * static_cast<double>(num_aikg_variants);
     auto t_start = Time::now();
     size_t iter = 0;
     while (get_duration_ms_till_now(t_start) < budget_ms) {
-        set_inputs(iter / block);
+        set_inputs((iter / block) % timing_sets);
         for (auto& v : variants) {
+            if (!v.timed)
+                continue;
             for (size_t k = 0; k < block; ++k) {
                 const auto t0 = std::chrono::steady_clock::now();
                 v.req.infer();
@@ -592,26 +834,48 @@ void compare_aikernelgen_with_stock(ov::Core& core,
         }
         iter += block;
     }
-    const auto stock = get_latency_stats(variants[0].lat_us);
+    const auto stock_stats = get_latency_stats(variants[0].lat_us);
     slog::info << "Latency (" << iter / block << " interleaved rounds of " << block
                << " sync infers per variant):" << slog::endl;
-    for (const auto& v : variants) {
-        const auto s = get_latency_stats(v.lat_us);
+    for (size_t v = 0; v < variants.size(); ++v) {
+        if (!variants[v].timed)
+            continue;
+        const auto s = get_latency_stats(variants[v].lat_us);
+        const double speedup = s.median_us > 0 ? stock_stats.median_us / s.median_us : 0.0;
         std::ostringstream line;
-        line << "  " << std::left << std::setw(11) << v.name << " median " << std::right << std::setw(8)
+        line << "  " << std::left << std::setw(11) << variants[v].name << " median " << std::right << std::setw(8)
              << double_to_string(s.median_us) << " us, min " << std::setw(8) << double_to_string(s.min_us)
-             << " us, avg " << std::setw(8) << double_to_string(s.avg_us) << " us, speedup vs stock (median) "
-             << double_to_string(s.median_us > 0 ? stock.median_us / s.median_us : 0.0) << "x";
+             << " us, avg " << std::setw(8) << double_to_string(s.avg_us) << " us, p99 " << std::setw(8)
+             << double_to_string(s.p99_us) << " us, speedup vs stock (median) " << double_to_string(speedup) << "x";
         slog::info << line.str() << slog::endl;
+        variants_json[v]["latency_us"] = {{"median", s.median_us},
+                                          {"min", s.min_us},
+                                          {"avg", s.avg_us},
+                                          {"p99", s.p99_us},
+                                          {"count", s.count}};
+        variants_json[v]["speedup_vs_stock_median"] = speedup;
     }
-    const std::string inputs_desc = std::to_string(num_sets) + " benchmark input set(s)" +
-                                    (extra_sets ? " + 2 extreme + 1000 random int8 inputs" : "");
+    slog::info << "Output differences over " << inputs_desc << ":" << slog::endl;
+    nlohmann::json diffs_json = nlohmann::json::array();
     for (size_t p = 0; p < pairs.size(); ++p) {
-        slog::info << "Max abs output diff " << variants[pairs[p].first].name << " vs "
-                   << variants[pairs[p].second].name << ": "
-                   << (max_diff[p] < 0 ? std::string("n/a (unsupported output type)") : double_to_string(max_diff[p]))
-                   << " (over " << inputs_desc << ")" << slog::endl;
+        for (size_t o = 0; o < num_outputs; ++o) {
+            const auto out_name = aikg_compiled.output(o).get_names().empty() ? "output" + std::to_string(o)
+                                                                              : aikg_compiled.output(o).get_any_name();
+            slog::info << "  " << variants[pairs[p].first].name << " vs " << variants[pairs[p].second].name << " ["
+                       << out_name << "]: " << diffs[p][o].to_string() << slog::endl;
+            auto j = diffs[p][o].to_json();
+            j["a"] = variants[pairs[p].first].name;
+            j["b"] = variants[pairs[p].second].name;
+            j["output"] = out_name;
+            diffs_json.push_back(j);
+        }
     }
+    report["variants"] = variants_json;
+    report["diffs"] = diffs_json;
+    report["diff_inputs"] = inputs_desc;
+    report["interleaved_rounds"] = iter / block;
+    report["block"] = block;
+    write_json();
     slog::info << sep << slog::endl;
 }
 }  // namespace
@@ -933,6 +1197,7 @@ int main(int argc, char* argv[]) {
         const bool compile_only = isFlagSetInCommandLine("niter") && FLAGS_niter == 0;
 
         std::shared_ptr<ov::Model> aikgModel;
+        double aikgCompileMs = 0.0;
         if (FLAGS_load_from_file && !isNetworkCompiled) {
             if (!FLAGS_mean_values.empty() || !FLAGS_scale_values.empty()) {
                 throw std::runtime_error("--mean_values and --scale_values aren't supported with --load_from_file. "
@@ -1145,6 +1410,7 @@ int main(int argc, char* argv[]) {
             aikgModel = model;
             compiledModel = core.compile_model(model, device_name, device_config);
             duration_ms = get_duration_ms_till_now(startTime);
+            aikgCompileMs = duration_ms;
             auto compile_model_mem_end = get_peak_memory_usage();
             slog::info << "Compile model took " << double_to_string(duration_ms) << " ms" << slog::endl;
 
@@ -1744,8 +2010,10 @@ int main(int argc, char* argv[]) {
                                            device_name,
                                            device_config,
                                            compiledModel,
+                                           aikgCompileMs,
                                            inputsData,
-                                           totalDuration);
+                                           totalDuration,
+                                           fps);
         }
 
     } catch (const std::exception& ex) {

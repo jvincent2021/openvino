@@ -570,6 +570,8 @@ void Config::readProperties(const ov::AnyMap& prop, const ModelType modelType) {
                                ". Expected tflite, float or empty.");
             }
             aikg.requant = requant;
+        } else if (key == ov::intel_cpu::aikernelgen_openvino_pythonpath.name()) {
+            aikg.openvinoPythonPath = val.as<std::string>();
         } else if (key == ov::intel_cpu::aikernelgen_agent_model.name()) {
             aikg.agentModel = val.as<std::string>();
         } else if (key == ov::intel_cpu::aikernelgen_agent_max_attempts.name()) {

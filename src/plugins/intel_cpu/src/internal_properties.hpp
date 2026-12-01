@@ -128,8 +128,8 @@ static constexpr Property<int32_t, PropertyMutability::RW> aikernelgen_agent_tim
     "AIKERNELGEN_AGENT_TIME_BUDGET_S"};
 
 /**
- * @brief aikernelgen granularity: "STITCHED" (default, one kernel for the whole chain) or "PER_KERNEL" (one kernel per
- * FC layer plus one for Softmax, executed node by node by the CPU graph)
+ * @brief aikernelgen granularity: "STITCHED" (default, one kernel for the whole chain / model) or "PER_KERNEL" (one
+ * kernel per fused group, e.g. per FC layer plus one for Softmax; the CPU graph executes them node by node)
  */
 static constexpr Property<std::string, PropertyMutability::RW> aikernelgen_granularity{"AIKERNELGEN_GRANULARITY"};
 
@@ -137,5 +137,12 @@ static constexpr Property<std::string, PropertyMutability::RW> aikernelgen_granu
  * @brief Requantisation mode forwarded to the bridge as --requant: "tflite" | "float" | "" (bridge default)
  */
 static constexpr Property<std::string, PropertyMutability::RW> aikernelgen_requant{"AIKERNELGEN_REQUANT"};
+
+/**
+ * @brief Python bindings directory of this OpenVINO build, exported to the bridge as OVAIKG_OPENVINO_PYTHONPATH
+ * (default: env OVAIKG_OPENVINO_PYTHONPATH, else derived from the location of the CPU plugin library)
+ */
+static constexpr Property<std::string, PropertyMutability::RW> aikernelgen_openvino_pythonpath{
+    "AIKERNELGEN_OPENVINO_PYTHONPATH"};
 
 }  // namespace ov::intel_cpu

@@ -107,7 +107,8 @@ struct Config {
         std::string agentModel = "claude-sonnet-5.5";
         int32_t agentMaxAttempts = 0;
         int32_t agentTimeBudgetS = 0;
-        std::string requant;  // tflite|float, empty -> bridge default
+        std::string requant;             // tflite|float, empty -> bridge default
+        std::string openvinoPythonPath;  // empty -> env OVAIKG_OPENVINO_PYTHONPATH or derived from the plugin location
     } aikg;
     ov::threading::IStreamsExecutor::Config streamExecutorConfig;
     int streams = 1;

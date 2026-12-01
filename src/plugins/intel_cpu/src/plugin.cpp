@@ -388,6 +388,8 @@ std::shared_ptr<ov::ICompiledModel> Plugin::compile_model(const std::shared_ptr<
 
     calculate_streams(conf, cloned_model);
 
+    transformations.AiKernelGenPlan();
+
     if (!conf.cacheEncrypt || !conf.cacheDecrypt) {
         conf.cacheEncrypt = codec_xor_str;
         conf.cacheDecrypt = codec_xor_str;
