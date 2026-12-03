@@ -13,9 +13,9 @@
 #include "config.h"
 
 /**
- * Helpers shared by the aikernelgen passes (contract v1 int8 chains and contract v2 float plans): cache directory
- * handling, the FNV-1a 64 key, atomic file publication and the bridge process management (fork/exec with an argv
- * array, never via a shell).
+ * Helpers shared by the aikernelgen passes (contract v1 int8 chains, v2 float plans, v3 LLM FC kernels): cache
+ * directory handling, the FNV-1a 64 key, atomic file publication and the bridge process management (fork/exec with an
+ * argv array, never via a shell).
  */
 namespace ov::intel_cpu::aikg {
 
@@ -53,6 +53,8 @@ struct Bridge {
     std::vector<std::string> build_argv(const fs::path& dir, const char* mode) const;
     // v2: python -m ovaikg plan --dir <dir> --mode <mode>
     std::vector<std::string> plan_argv(const fs::path& dir, const char* mode) const;
+    // v3: python -m ovaikg kernel3 --dir <dir> --mode <mode>
+    std::vector<std::string> kernel3_argv(const fs::path& dir, const char* mode) const;
     // appends --model / --max-attempts / --time-budget-s
     static void add_agent_args(std::vector<std::string>& argv, const Config::AiKernelGenConfig& cfg);
 };

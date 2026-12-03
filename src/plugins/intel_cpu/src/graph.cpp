@@ -47,6 +47,7 @@
 #include "memory_desc/cpu_memory_desc_utils.h"
 #include "memory_state.h"
 #include "node.h"
+#include "nodes/aikernelgen.h"
 #include "nodes/common/cpu_memcpy.h"
 #include "nodes/convert.h"
 #include "nodes/input.h"
@@ -72,6 +73,7 @@
 #include "perf_count.h"
 #include "proxy_mem_blk.h"
 #include "thread_pool_imp.hpp"
+#include "utils/aikernelgen_bridge.hpp"
 #include "utils/debug_capabilities.h"
 #include "utils/general_utils.h"
 #include "utils/node_dumper.h"
@@ -402,6 +404,22 @@ void Graph::Activate() {
     Allocate();
 
     CreatePrimitivesAndExecConstants();
+
+    size_t aikgFcNodes = 0;
+    int64_t aikgExtraBytes = 0;
+    for (const auto& graphNode : graphNodes) {
+        if (graphNode->getType() == Type::AiKernelGen) {
+            const auto* aikg = dynamic_cast<const node::AiKernelGen*>(graphNode.get());
+            if (aikg != nullptr && aikg->isFullyConnectedKernel()) {
+                ++aikgFcNodes;
+                aikgExtraBytes += aikg->getExtraBytes();
+            }
+        }
+    }
+    if (aikgFcNodes != 0) {
+        aikg::log_info("v3: " + std::to_string(aikgFcNodes) + " AiKernelGen FullyConnected node(s) prepared, " +
+                       "kernel-reported extra memory " + std::to_string(aikgExtraBytes) + " bytes");
+    }
 
 #ifndef CPU_DEBUG_CAPS
     for (auto& graphNode : graphNodes) {
@@ -2015,6 +2033,11 @@ void Graph::EnforceInferencePrecision() const {
             const auto subgraph = std::dynamic_pointer_cast<node::Subgraph>(node);
             OPENVINO_ASSERT(subgraph, "Node with Subgraph type can't be casted to Subgraph node");
             return subgraph->has_domain_sensitive_ops();
+        }
+        // aikernelgen ABI v3 FullyConnected kernels take the place of FullyConnected
+        if (type == Type::AiKernelGen) {
+            const auto* aikg = dynamic_cast<const node::AiKernelGen*>(node.get());
+            return aikg != nullptr && aikg->isFullyConnectedKernel();
         }
         return any_of(type,
                       Type::Convolution,     // conv nets

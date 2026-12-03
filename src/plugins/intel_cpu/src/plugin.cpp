@@ -400,6 +400,8 @@ std::shared_ptr<ov::ICompiledModel> Plugin::compile_model(const std::shared_ptr<
 
     transformations.CpuSpecificOpSet();
 
+    transformations.AiKernelGenFC();
+
     DEBUG_LOG(PrintableModel(*cloned_model, "cpu_"));
 
     OPENVINO_ASSERT(cloned_model->inputs().size() == model->inputs().size() &&

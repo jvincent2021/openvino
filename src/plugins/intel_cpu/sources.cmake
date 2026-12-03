@@ -585,6 +585,8 @@ set(CPU_PLUGIN_SRCS
     ${CPU_SRC_DIR}/sub_memory_manager.hpp
     ${CPU_SRC_DIR}/thread_pool_imp.cpp
     ${CPU_SRC_DIR}/thread_pool_imp.hpp
+    ${CPU_SRC_DIR}/transformations/cpu_opset/common/op/aikernelgen_fc.cpp
+    ${CPU_SRC_DIR}/transformations/cpu_opset/common/op/aikernelgen_fc.hpp
     ${CPU_SRC_DIR}/transformations/cpu_opset/common/op/aikernelgen_subgraph.cpp
     ${CPU_SRC_DIR}/transformations/cpu_opset/common/op/aikernelgen_subgraph.hpp
     ${CPU_SRC_DIR}/transformations/cpu_opset/common/op/causal_mask_preprocess.cpp
@@ -603,6 +605,8 @@ set(CPU_PLUGIN_SRCS
     ${CPU_SRC_DIR}/transformations/cpu_opset/common/op/submodel.hpp
     ${CPU_SRC_DIR}/transformations/cpu_opset/common/op/swish_cpu.cpp
     ${CPU_SRC_DIR}/transformations/cpu_opset/common/op/swish_cpu.hpp
+    ${CPU_SRC_DIR}/transformations/cpu_opset/common/pass/aikernelgen_fc.cpp
+    ${CPU_SRC_DIR}/transformations/cpu_opset/common/pass/aikernelgen_fc.hpp
     ${CPU_SRC_DIR}/transformations/cpu_opset/common/pass/aikernelgen_plan.cpp
     ${CPU_SRC_DIR}/transformations/cpu_opset/common/pass/aikernelgen_plan.hpp
     ${CPU_SRC_DIR}/transformations/cpu_opset/common/pass/aikernelgen_tokenization.cpp

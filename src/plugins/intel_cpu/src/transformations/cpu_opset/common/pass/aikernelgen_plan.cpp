@@ -726,6 +726,10 @@ bool AiKernelGenPlanTokenization::run_on_model(const std::shared_ptr<ov::Model>&
         ov::op::util::has_op_with_type<AiKernelGenSubgraph>(model)) {
         return false;
     }
+    // dynamic or stateful models (LLMs) are handled by contract v3 after the CPU opset conversion
+    if (model->is_dynamic() || !model->get_variables().empty()) {
+        return false;
+    }
     const auto t0 = std::chrono::steady_clock::now();
     const bool per_kernel = m_config.granularity == Config::AiKernelGenGranularity::PerKernel;
     const int threads = std::max(1, m_threads);

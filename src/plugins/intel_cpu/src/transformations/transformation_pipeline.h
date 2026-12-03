@@ -25,6 +25,7 @@ public:
     void UpToLpt();
     // aikernelgen contract v2 (float models): after PreLpt/Lpt and the streams calculation, before PostLpt
     void AiKernelGenPlan();
+    void AiKernelGenFC();
     void CpuSpecificOpSet();
     void PostLpt();
     void Snippets();

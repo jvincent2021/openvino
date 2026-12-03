@@ -162,6 +162,10 @@ std::vector<std::string> Bridge::plan_argv(const fs::path& dir, const char* mode
     return {python, "-m", "ovaikg", "plan", "--dir", dir.string(), "--mode", mode};
 }
 
+std::vector<std::string> Bridge::kernel3_argv(const fs::path& dir, const char* mode) const {
+    return {python, "-m", "ovaikg", "kernel3", "--dir", dir.string(), "--mode", mode};
+}
+
 void Bridge::add_agent_args(std::vector<std::string>& argv, const Config::AiKernelGenConfig& cfg) {
     argv.insert(argv.end(), {"--model", cfg.agentModel});
     if (cfg.agentMaxAttempts > 0) {
